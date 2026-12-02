@@ -46,3 +46,9 @@ A hackathon project: a CNN (MobileNetV2 transfer learning) that classifies a sin
 `build_notebook.py` regenerates the notebook if you edit it.
 
 ⚠️ Screening aid only, not a medical diagnosis.
+
+## 🌐 The web app (`app/`)
+Step 13 of `AnemiaEye.ipynb` packages the trained model into a web app and publishes it as a free Hugging Face Space
+(permanent link, works on phones). `app/app_template.py` is the app layout; the build script fills in the notebook's own
+preprocessing/prediction functions to produce `app/app.py`, so the web app and the notebook always run the same code.
+Run locally (after step 13 created `anemiaeye_webapp/`): `cd anemiaeye_webapp && pip install -r requirements.txt && python app.py`

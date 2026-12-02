@@ -54,6 +54,7 @@ warnings.filterwarnings("ignore")
 # ---------------- CONFIG (change only if the auto-detection below needs help) ----------------
 DATA_SOURCE = "kaggle"       # "kaggle" = download automatically | "upload" = upload a .zip yourself
 KAGGLE_DATASET = "harshwardhanfartale/eyes-defy-anemia"
+HF_SPACE_NAME = "AnemiaEye"  # name of the public web app on Hugging Face (step 13)
 DATA_DIR = "data"            # where the dataset gets extracted
 HB_THRESHOLD = None          # None = WHO by sex (women 12, men 13, unknown 12). Set 11.0 for a children-only dataset
 IMAGE_PATH_FILTER = ""       # e.g. "roi" to use only paths containing "roi" (if the zip has original + cropped versions)
@@ -93,6 +94,7 @@ def extract_all(zip_path, dest):
         except zipfile.BadZipFile:
             pass
 
+DATASET_LABEL = KAGGLE_DATASET if DATA_SOURCE == "kaggle" else "uploaded dataset"
 if not os.path.isdir(DATA_DIR) or not os.listdir(DATA_DIR):
     os.makedirs(DATA_DIR, exist_ok=True)
     if DATA_SOURCE == "kaggle":
@@ -111,6 +113,7 @@ if not os.path.isdir(DATA_DIR) or not os.listdir(DATA_DIR):
         if not zips:
             from google.colab import files
             zips = list(files.upload().keys())
+        DATASET_LABEL = ", ".join(os.path.splitext(os.path.basename(z))[0] for z in zips)
         for z in zips:
             if not zipfile.is_zipfile(z):
                 raise RuntimeError(f"'{z}' is not a valid zip file: it may be corrupted or only partly "
@@ -465,8 +468,10 @@ F_all, E_all = np.vstack([F_tr, F_val]), np.vstack([E_tr, E_val]); y_all = np.co
 g_all = pd.concat([train.group, val.group]).values
 o_all = np.concatenate([train.is_original.values, val.is_original.values])     # CV on original photos only
 cv = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=SEED)
+cv_scores = {}
 for name, mdl, X in [("① Color + LogReg", model_color, F_all), ("② CNN features + LogReg", model_deep, E_all)]:
     s = cross_val_score(mdl, X[o_all], y_all[o_all], cv=cv, groups=g_all[o_all], scoring="accuracy")
+    cv_scores[name] = {"mean": float(s.mean()), "std": float(s.std())}
     print(f"5-fold CV {name}: {s.mean()*100:.1f}% ± {s.std()*100:.1f}%")
 
 fig, ax = plt.subplots(1, 3, figsize=(17, 4.5))
@@ -511,10 +516,24 @@ plt.tight_layout(); plt.savefig("gradcam.png", dpi=150); plt.show()
 """)
 
 code("""
-# 10) Save models + demo examples
-import joblib
+# 10) Save models + demo examples (everything the web app needs)
+import json
 os.makedirs("examples", exist_ok=True)
-model_cnn.save("anemiaeye_cnn.keras"); joblib.dump({"color": model_color, "deep": model_deep, "hb": hb_model}, "anemiaeye_sklearn.joblib")
+model_cnn.save("anemiaeye_cnn.keras")
+embedder.save("anemiaeye_embedder.keras")
+
+def linear_to_json(pipe):
+    \"\"\"StandardScaler + LogisticRegression/Ridge as plain numbers, so the app needs no scikit-learn pickle.\"\"\"
+    sc, lin = pipe.steps[0][1], pipe.steps[-1][1]
+    return {"mean": sc.mean_.tolist(), "scale": sc.scale_.tolist(),
+            "coef": np.atleast_2d(lin.coef_).tolist(), "intercept": np.atleast_1d(lin.intercept_).tolist()}
+
+json.dump({"color": linear_to_json(model_color), "deep": linear_to_json(model_deep),
+           "hb": linear_to_json(hb_model) if hb_model is not None else None}, open("linear_models.json", "w"))
+json.dump({"img_size": IMG_SIZE, "best_model": BEST, "hb_threshold": HB_THRESHOLD,
+           "n_photos": int(df.is_original.sum()), "dataset": DATASET_LABEL,
+           "metrics": {k: float(v) for k, v in results.loc[BEST].items()}, "cv": cv_scores},
+          open("config.json", "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 for i in range(min(6, len(test))):
     tag = "anemic" if y_te[i] else "normal"
     Image.fromarray(X_te[i]).save(f"examples/{tag}_{i}.png")
@@ -664,7 +683,7 @@ def screen(image, use_auto_crop=True):
                "Re-check if symptoms (tiredness, paleness, dizziness) appear.\\n\\n"
                f"**النتيجة: على الأرجح لا يوجد فقر دم ({(1-p)*100:.0f}%)**")
     txt += crop_note + "\\n\\n_⚠️ Screening aid only, not a medical diagnosis._"
-    heat = overlay(img, gradcam(img))
+    heat = (overlay(img, gradcam(img)) * 255).astype("uint8")
     return {"Anemic / فقر دم": p, "Normal / طبيعي": 1 - p}, heat, txt
 
 demo = gr.Interface(
@@ -680,6 +699,102 @@ demo = gr.Interface(
                  f"ROC-AUC **{results.loc[BEST, 'ROC-AUC']:.2f}** | Trained on {int(df.is_original.sum())} conjunctiva photos"),
 )
 demo.launch(share=True)
+""")
+
+
+# ---------------------------------------------------------------------------------------------
+# Step 13: build the web app (app.py) from app/app_template.py + the notebook's OWN functions,
+# so the web app runs exactly the same preprocessing/prediction code as the notebook.
+import ast, os as _os
+_CORE_NAMES = ["LOWER_LID", "prepare", "color_features", "is_segmented", "lower_lid_box", "segment_conjunctiva",
+               "auto_crop", "gradcam", "overlay", "predict_prob"]
+_found = {}
+for _c in cells:
+    if _c["cell_type"] != "code":
+        continue
+    _src = "\n".join(l for l in _c["source"].split("\n") if not l.lstrip().startswith("!"))
+    for _node in ast.parse(_src).body:
+        _name = _node.name if isinstance(_node, ast.FunctionDef) else (
+            _node.targets[0].id if isinstance(_node, ast.Assign) and isinstance(_node.targets[0], ast.Name) else None)
+        if _name in _CORE_NAMES:
+            assert _name not in _found, f"{_name} defined twice in the notebook"
+            _found[_name] = ast.get_source_segment(_src, _node)
+_missing = [n for n in _CORE_NAMES if n not in _found]
+assert not _missing, f"missing in notebook: {_missing}"
+_here = _os.path.dirname(_os.path.abspath(__file__))
+_template = open(_os.path.join(_here, "app", "app_template.py"), encoding="utf-8").read()
+APP_PY = _template.replace("# @@CORE@@", "\n\n\n".join(_found[n] for n in _CORE_NAMES))
+open(_os.path.join(_here, "app", "app.py"), "w", encoding="utf-8").write(APP_PY)
+assert "\'\'\'" not in APP_PY and not APP_PY.rstrip().endswith("\\")
+
+md("""
+## 13) Publish the web app 🚀
+This turns the trained model into a **real web app with a permanent link** (a free Hugging Face Space), usable on any phone or laptop,
+no Colab needed. It has tabs for **screening**, **how to take the photo**, and **about the model**, in English and Arabic.
+
+**One-time setup (2 minutes):**
+1. Create a free account at **https://huggingface.co/join**
+2. Go to **https://huggingface.co/settings/tokens**, then **Create new token**, choose type **Write**, and copy it
+3. Run the next cell and paste the token when asked (or save it in Colab under 🔑 *Secrets* as `HF_TOKEN`)
+
+The cell also creates `anemiaeye_webapp.zip`: the same app as files, if you prefer to upload it by hand at https://huggingface.co/new-space (SDK: Gradio).
+""")
+
+code("""# 13) Package and publish the web app
+import sys, json, importlib.metadata
+SPACE = "anemiaeye_webapp"
+os.makedirs(f"{SPACE}/examples", exist_ok=True)
+
+APP_PY = r\'\'\'""" + APP_PY + """\'\'\'
+open(f"{SPACE}/app.py", "w", encoding="utf-8").write(APP_PY)
+for f in ["anemiaeye_cnn.keras", "anemiaeye_embedder.keras", "linear_models.json", "config.json", "face_landmarker.task"]:
+    if os.path.exists(f):
+        shutil.copy(f, SPACE)
+for f in glob.glob("examples/*.png"):
+    shutil.copy(f, f"{SPACE}/examples/")
+
+# TensorFlow/Keras pinned to the versions used for training, so the saved networks load correctly
+open(f"{SPACE}/requirements.txt", "w").write("\\n".join([
+    f"tensorflow=={tf.__version__}", f"keras=={keras.__version__}",
+    "numpy", "scipy", "scikit-image", "pillow", "matplotlib", "mediapipe"]) + "\\n")
+open(f"{SPACE}/packages.txt", "w").write("libgl1\\nlibegl1\\nlibgles2\\n")      # system libraries for MediaPipe
+open(f"{SPACE}/README.md", "w", encoding="utf-8").write(f\'\'\'---
+title: AnemiaEye
+emoji: 👁️
+colorFrom: red
+colorTo: pink
+sdk: gradio
+sdk_version: {gr.__version__}
+python_version: "{sys.version_info.major}.{sys.version_info.minor}"
+app_file: app.py
+pinned: false
+---
+# AnemiaEye
+Needle-free anemia screening from a photo of the inner eyelid. Screening aid only, not a medical diagnosis.
+\'\'\')
+shutil.make_archive(SPACE, "zip", SPACE)
+print(f"✅ Web app ready in {SPACE}/ (also zipped as {SPACE}.zip):", sorted(os.listdir(SPACE)))
+
+token = None
+try:
+    from google.colab import userdata
+    token = userdata.get("HF_TOKEN")
+except Exception:
+    pass
+if not token:
+    from getpass import getpass
+    token = getpass("Paste your Hugging Face WRITE token (or just press Enter to skip publishing): ").strip()
+if token:
+    from huggingface_hub import HfApi
+    api = HfApi(token=token)
+    repo_id = f"{api.whoami()['name']}/{HF_SPACE_NAME}"
+    api.create_repo(repo_id, repo_type="space", space_sdk="gradio", exist_ok=True)
+    api.upload_folder(folder_path=SPACE, repo_id=repo_id, repo_type="space")
+    print(f"🚀 Published! Your web app: https://huggingface.co/spaces/{repo_id}")
+    print("   First start takes about 5–10 minutes (it installs TensorFlow). After that the link stays live.")
+else:
+    print(f"Publishing skipped. Download {SPACE}.zip (Files panel on the left) and upload its files at "
+          "https://huggingface.co/new-space (choose SDK: Gradio).")
 """)
 
 nb = {"cells": cells, "metadata": {"accelerator": "GPU", "colab": {"provenance": [], "gpuType": "T4"},
