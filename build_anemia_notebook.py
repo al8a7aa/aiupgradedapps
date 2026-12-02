@@ -280,8 +280,9 @@ def prepare(img):
         x = np.asarray(img.convert("RGB")).astype("float32")
         k = max(2, min(x.shape[:2]) // 20)
         corners = np.concatenate([c.reshape(-1, 3) for c in (x[:k, :k], x[:k, -k:], x[-k:, :k], x[-k:, -k:])])
-        if corners.std(0).max() < 12:                          # flat background => segmented image
-            mask = np.abs(x - np.median(corners, 0)).max(-1) > 25
+        bg = np.median(corners, 0)
+        if corners.std(0).max() < 12 and (bg.max() < 60 or bg.min() > 230):   # flat dark/white background => segmented
+            mask = np.abs(x - bg).max(-1) > 25
         else:
             mask = np.ones(x.shape[:2], bool)
     if mask.mean() < 0.01:
@@ -521,9 +522,114 @@ print("Saved models, slide images (samples.png, hb_distribution.png, evaluation.
 """)
 
 md("""
-## 11) The app: screening from a photo
-Upload (or take with the webcam) a photo **cropped tightly to the inner lower eyelid**. Best results: a crop of only the pink tissue
-on a plain dark background, like the training images. The app standardizes the image the same way as in training. You get the anemia risk, an **estimated hemoglobin value**, and advice.
+## 11) Auto-crop for live photos (MediaPipe + color segmentation)
+The training images are **tight crops of the pink inner eyelid** on a plain background. A live phone photo shows the whole eye and face,
+so before predicting we turn it into the same kind of crop:
+1. **MediaPipe Face Landmarker** finds the face and the **lower eyelid**, and we crop the area just below it (where the pink tissue shows when the lid is pulled down).
+2. **Color segmentation** keeps only the reddest connected region (Otsu threshold on the Lab redness channel) and blacks out the rest.
+3. **Fallbacks:** no face found (close-up of the eye) → segment the whole photo; segmentation unsure → use the crop as it is.
+Images that are already cropped (flat or transparent background, like the dataset) are left untouched.
+""")
+
+code("""
+!pip install -q mediapipe
+import urllib.request
+from scipy import ndimage
+from skimage.filters import threshold_otsu
+
+landmarker = None
+try:
+    import mediapipe as mp
+    from mediapipe.tasks import python as mp_python
+    from mediapipe.tasks.python import vision as mp_vision
+    FL_PATH = "face_landmarker.task"
+    if not os.path.exists(FL_PATH):
+        urllib.request.urlretrieve("https://storage.googleapis.com/mediapipe-models/face_landmarker/"
+                                   "face_landmarker/float16/1/face_landmarker.task", FL_PATH)
+    landmarker = mp_vision.FaceLandmarker.create_from_options(mp_vision.FaceLandmarkerOptions(
+        base_options=mp_python.BaseOptions(model_asset_path=FL_PATH), num_faces=1))
+    print("✅ MediaPipe face landmarker ready")
+except Exception as e:
+    print("⚠️ MediaPipe unavailable, auto-crop will use color segmentation only:", e)
+
+LOWER_LID = {"right eye": [33, 7, 163, 144, 145, 153, 154, 155, 133],      # face-mesh landmark ids
+             "left eye": [362, 382, 381, 380, 374, 373, 390, 249, 263]}
+
+def is_segmented(image):
+    \"\"\"True for dataset-style crops: transparent or flat (uniform) background.\"\"\"
+    a = np.asarray(image)
+    if a.ndim == 3 and a.shape[-1] == 4 and (a[..., 3] < 250).mean() > 0.05:
+        return True
+    x = a[..., :3].astype("float32"); k = max(2, min(x.shape[:2]) // 20)
+    corners = np.concatenate([c.reshape(-1, 3) for c in (x[:k, :k], x[:k, -k:], x[-k:, :k], x[-k:, -k:])])
+    bg = np.median(corners, 0)
+    return corners.std(0).max() < 12 and (bg.max() < 60 or bg.min() > 230)   # flat near-black/white background
+
+def lower_lid_box(rgb):
+    if landmarker is None:
+        return None
+    h, w = rgb.shape[:2]
+    res = landmarker.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb)))
+    if not res.face_landmarks:
+        return None
+    lm = res.face_landmarks[0]; best = None
+    for name, idx in LOWER_LID.items():
+        pts = np.array([[lm[i].x * w, lm[i].y * h] for i in idx])
+        x0, x1 = pts[:, 0].min(), pts[:, 0].max(); ew = x1 - x0
+        box = (int(max(0, x0 - 0.15 * ew)), int(max(0, pts[:, 1].min() - 0.05 * ew)),
+               int(min(w, x1 + 0.15 * ew)), int(min(h, pts[:, 1].max() + 0.6 * ew)))
+        if best is None or ew > best[0]:
+            best = (ew, box)                                  # the bigger (closer) eye
+    return best[1]
+
+def segment_conjunctiva(rgb):
+    x = rgb.astype("float32") / 255.0
+    lab = rgb2lab(x); L, a = lab[..., 0], lab[..., 1]
+    valid = (L > 20) & (L < 97)                               # skip eyelashes/pupil and light reflections
+    if valid.sum() < 200:
+        return None
+    m = valid & (a > threshold_otsu(a[valid]))               # the redder part of the region
+    m = ndimage.binary_closing(ndimage.binary_opening(m, iterations=2), iterations=3)
+    m = ndimage.binary_fill_holes(m)
+    lbl, n = ndimage.label(m)
+    if n == 0:
+        return None
+    m = lbl == (np.argmax(ndimage.sum(m, lbl, range(1, n + 1))) + 1)   # largest connected region
+    if not 0.02 < m.mean() < 0.85:
+        return None
+    out = rgb.copy(); out[~m] = 0
+    return out
+
+def auto_crop(image):
+    \"\"\"Returns (image ready for prepare(), explanation).\"\"\"
+    a = np.asarray(image)
+    if is_segmented(a):
+        return a, "image is already a cropped eyelid"
+    im = Image.fromarray(a[..., :3].astype("uint8")); im.thumbnail((1280, 1280))   # phones give huge photos
+    rgb = np.asarray(im); notes = []
+    try:
+        box = lower_lid_box(rgb)
+    except Exception as e:
+        box = None; notes.append(f"MediaPipe error ({e})")
+    if box:
+        x0, y0, x1, y1 = box; rgb = rgb[y0:y1, x0:x1]; notes.append("face found → cropped below the lower eyelid")
+    else:
+        notes.append("no face found (close-up?) → using the whole photo")
+    seg = segment_conjunctiva(rgb)
+    if seg is None:
+        notes.append("could not isolate the pink tissue → using the crop as it is"); seg = rgb
+    else:
+        notes.append("pink tissue isolated")
+    return seg, "; ".join(notes)
+
+# Quick self-test on the first test image (already cropped → untouched)
+print(auto_crop(np.asarray(Image.open(test.path[0])))[1])
+""")
+
+md("""
+## 12) The app: screening from a photo
+Pull down the lower eyelid and take a photo (upload or webcam). With **Auto-crop** on, the app finds the eyelid and isolates the
+pink tissue (step 11) so the photo looks like the training images. The heatmap image shows **exactly what the model analyzed**. You get the anemia risk, an **estimated hemoglobin value**, and advice.
 `share=True` creates a public link for phones and judges.
 """)
 
@@ -536,9 +642,13 @@ def predict_prob(img_uint8):
     if BEST.startswith("②"): return float(model_deep.predict_proba(embed(X))[0, 1])
     return float(cnn_prob(X)[0])
 
-def screen(image):
+def screen(image, use_auto_crop=True):
     if image is None:
         return None, None, "Please upload a photo of the inner lower eyelid."
+    crop_note = ""
+    if use_auto_crop:
+        image, crop_note = auto_crop(image)
+        crop_note = f"\\n\\n_Auto-crop: {crop_note}_"
     img = prepare(image).astype("uint8")
     p = predict_prob(img)
     txt = ""
@@ -553,19 +663,21 @@ def screen(image):
         txt = (f"### 🟢 Likely NOT anemic ({(1-p)*100:.0f}%)\\n" + txt +
                "Re-check if symptoms (tiredness, paleness, dizziness) appear.\\n\\n"
                f"**النتيجة: على الأرجح لا يوجد فقر دم ({(1-p)*100:.0f}%)**")
-    txt += "\\n\\n_⚠️ Screening aid only, not a medical diagnosis._"
+    txt += crop_note + "\\n\\n_⚠️ Screening aid only, not a medical diagnosis._"
     heat = overlay(img, gradcam(img))
     return {"Anemic / فقر دم": p, "Normal / طبيعي": 1 - p}, heat, txt
 
 demo = gr.Interface(
     fn=screen,
-    inputs=gr.Image(type="numpy", sources=["upload", "webcam"], label="Inner lower eyelid photo / صورة باطن الجفن السفلي"),
-    outputs=[gr.Label(num_top_classes=2, label="Result / النتيجة"), gr.Image(label="Where the AI looked (Grad-CAM)"), gr.Markdown()],
-    examples=sorted(glob.glob("examples/*.png")),
+    inputs=[gr.Image(type="numpy", image_mode="RGBA", sources=["upload", "webcam"], label="Eye photo, lower eyelid pulled down / صورة العين"),
+            gr.Checkbox(value=True, label="Auto-crop the eyelid (MediaPipe) / قص الجفن تلقائياً")],
+    outputs=[gr.Label(num_top_classes=2, label="Result / النتيجة"),
+             gr.Image(label="What the AI analyzed + where it looked (Grad-CAM)"), gr.Markdown()],
+    examples=[[p, True] for p in sorted(glob.glob("examples/*.png"))],
     title="👁️ AnemiaEye: needle-free anemia screening",
-    description=(f"Pull down the lower eyelid, take a photo, and crop it to the pink inner eyelid. "
+    description=(f"Gently pull down the lower eyelid and take a close, well-lit photo (no flash). "
                  f"Model: {BEST} | Test accuracy **{results.loc[BEST, 'Accuracy']*100:.1f}%** | "
-                 f"ROC-AUC **{results.loc[BEST, 'ROC-AUC']:.2f}** | Trained on {len(df)} conjunctiva images with lab hemoglobin values"),
+                 f"ROC-AUC **{results.loc[BEST, 'ROC-AUC']:.2f}** | Trained on {int(df.is_original.sum())} conjunctiva photos"),
 )
 demo.launch(share=True)
 """)
