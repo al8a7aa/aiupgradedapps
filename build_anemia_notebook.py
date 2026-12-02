@@ -57,6 +57,7 @@ KAGGLE_DATASET = "harshwardhanfartale/eyes-defy-anemia"
 DATA_DIR = "data"            # where the dataset gets extracted
 HB_THRESHOLD = None          # None = WHO by sex (women 12, men 13, unknown 12). Set 11.0 for a children-only dataset
 IMAGE_PATH_FILTER = ""       # e.g. "roi" to use only paths containing "roi" (if the zip has original + cropped versions)
+INCLUDE_AUGMENTED_IN_TRAIN = False  # if the dataset ships augmented copies (e.g. "Anemic-001 (3).png"): False = originals only
 HB_COLUMN = None             # force the hemoglobin column name, e.g. "Hb_level"
 ID_COLUMN = None             # force the image-ID column name, e.g. "IMAGE_ID"
 IMG_SIZE = 224
@@ -233,18 +234,32 @@ for j, p in enumerate(images):
     label = np.nan
     if not np.isnan(hb_val):
         label = int(hb_val < threshold_for(sex_of[j]))
-    else:   # fallback: folder names like "Anemic" / "Non-anemic"
-        parts = norm(os.path.relpath(p, DATA_DIR)).replace("/", " ")
-        if re.search(r"non[_ ]?an(a)?emi", parts): label = 0
-        elif re.search(r"an(a)?emi", parts): label = 1
+    else:   # fallback: label in the FILE name ("Anemic-001.png" / "Non-anemic-001.png"), else in a folder name
+        for part in [norm(os.path.basename(p))] + rel_parts[j][:-1][::-1]:
+            if re.search(r"non[_ ]?an(a)?emi|normal|healthy", part): label = 0; break
+            if re.search(r"(^|[_ ])an(a)?emic", part) or re.fullmatch(r"an(a)?emi[ac]?", part): label = 1; break
     rows.append({"path": p, "hb": hb_val, "sex": sex_of[j], "label": label,
                  "group": uid or norm(os.path.relpath(p, DATA_DIR))})
 
 df = pd.DataFrame(rows).dropna(subset=["label"]).reset_index(drop=True)
 df["label"] = df["label"].astype(int)
+df["is_original"] = True
+
+# Augmented copies ("Anemic-001 (3).png", "Anemic-001FV (2).png") belong to the same original photo ("Anemic-001.png").
+# Group them together so copies of one photo never sit in both training and test (that would inflate accuracy).
+if len(df) and df.hb.isna().all():
+    stems = df.path.map(lambda p: os.path.splitext(os.path.basename(p))[0].strip())
+    m = stems.str.extract(r"^(.*?\\d+)([A-Za-z]*)\\s*(\\(\\d+\\))?$")
+    orig_id = m[0].fillna(stems)
+    if orig_id.duplicated(keep=False).mean() > 0.3:
+        df["group"] = df.path.map(lambda p: os.path.dirname(p)) + "/" + orig_id.str.lower()
+        df["is_original"] = (m[1].fillna("") == "") & m[2].isna() & m[0].notna()
+        print(f"Augmented copies detected: {df.is_original.sum()} original photos, "
+              f"{(~df.is_original).sum()} copies, grouped by original photo")
 print(f"\\n✅ Usable labelled images: {len(df)} of {len(images)}  |  with Hb value: {df.hb.notna().sum()}")
-print("Class balance:", df.label.map({1: "anemic", 0: "non-anemic"}).value_counts().to_dict())
-print(f"Majority-class baseline accuracy: {max(df.label.mean(), 1-df.label.mean())*100:.1f}%  (our model must beat this)")
+_o = df[df.is_original]
+print("Class balance (original photos):", _o.label.map({1: "anemic", 0: "non-anemic"}).value_counts().to_dict())
+print(f"Majority-class baseline accuracy: {max(_o.label.mean(), 1-_o.label.mean())*100:.1f}%  (our model must beat this)")
 assert len(df) > 50, "Labels not found automatically: set HB_COLUMN / ID_COLUMN in the CONFIG cell (see printout above)."
 """)
 
@@ -281,6 +296,11 @@ trval = df.iloc[trval_idx].reset_index(drop=True); test = df.iloc[test_idx].rese
 sgk2 = StratifiedGroupKFold(n_splits=6, shuffle=True, random_state=SEED)
 tr_idx, val_idx = next(sgk2.split(trval, trval.label, trval.group))
 train = trval.iloc[tr_idx].reset_index(drop=True); val = trval.iloc[val_idx].reset_index(drop=True)
+# Validation and test use ORIGINAL photos only; training optionally adds the dataset's augmented copies
+val, test = val[val.is_original].reset_index(drop=True), test[test.is_original].reset_index(drop=True)
+if not INCLUDE_AUGMENTED_IN_TRAIN:
+    train = train[train.is_original].reset_index(drop=True)
+assert not set(train.group) & set(test.group), "leak: same photo in train and test"
 print(f"Train {len(train)} | Val {len(val)} | Test {len(test)}  (test is never used for training or model choice)")
 
 def load(paths):
@@ -408,9 +428,10 @@ print(f"✅ TEST ACCURACY: {results.loc[BEST, 'Accuracy']*100:.1f}%  |  ROC-AUC:
 # Robustness: 5-fold cross-validation (grouped by patient) on train+val for models ① and ②
 F_all, E_all = np.vstack([F_tr, F_val]), np.vstack([E_tr, E_val]); y_all = np.concatenate([y_tr, y_val])
 g_all = pd.concat([train.group, val.group]).values
+o_all = np.concatenate([train.is_original.values, val.is_original.values])     # CV on original photos only
 cv = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=SEED)
 for name, mdl, X in [("① Color + LogReg", model_color, F_all), ("② CNN features + LogReg", model_deep, E_all)]:
-    s = cross_val_score(mdl, X, y_all, cv=cv, groups=g_all, scoring="accuracy")
+    s = cross_val_score(mdl, X[o_all], y_all[o_all], cv=cv, groups=g_all[o_all], scoring="accuracy")
     print(f"5-fold CV {name}: {s.mean()*100:.1f}% ± {s.std()*100:.1f}%")
 
 fig, ax = plt.subplots(1, 3, figsize=(17, 4.5))
