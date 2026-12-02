@@ -1,5 +1,6 @@
 """Generates AEye.ipynb (Google Colab notebook). Run: python build_aeye_notebook.py"""
 import json
+import os as _os
 
 cells = []
 
@@ -267,6 +268,18 @@ print(f"\\n✅ Usable labelled images: {len(df)} of {len(images)}  |  with Hb va
 _o = df[df.is_original]
 print("Class balance (original photos):", _o.label.map({1: "anemic", 0: "non-anemic"}).value_counts().to_dict())
 print(f"Majority-class baseline accuracy: {max(_o.label.mean(), 1-_o.label.mean())*100:.1f}%  (our model must beat this)")
+def readable(p):
+    try:
+        with Image.open(p) as im:
+            im.load()
+        return True
+    except Exception:
+        return False
+df_all = df.copy()                                   # step 11b tries to recover the unreadable ones
+_ok = df.path.map(readable)
+if (~_ok).any():
+    print(f"⚠️ {int((~_ok).sum())} image files cannot be opened; skipped for now, step 11b tries to recover them")
+    df = df[_ok].reset_index(drop=True)
 assert len(df) > 50, "Labels not found automatically: set HB_COLUMN / ID_COLUMN in the CONFIG cell (see printout above)."
 """)
 
@@ -275,11 +288,15 @@ def prepare(img):
     \"\"\"Standardize one photo: background -> pure black, crop to the tissue, pad to a square (no stretching), resize.
     Works for segmented crops on a flat/transparent background AND for normal photos (then nothing is masked).\"\"\"
     img = img if isinstance(img, Image.Image) else Image.fromarray(np.asarray(img).astype("uint8"))
+    mask = None
     if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
         rgba = np.asarray(img.convert("RGBA")).astype("float32")
-        x = rgba[..., :3] * (rgba[..., 3:4] / 255.0)
-        mask = rgba[..., 3] > 10
-    else:
+        if (rgba[..., 3] < 250).mean() > 0.01:                  # real transparency: use it
+            x = rgba[..., :3] * (rgba[..., 3:4] / 255.0)
+            mask = rgba[..., 3] > 10
+        else:                                                   # fully opaque: treat like a normal image
+            img = img.convert("RGB")
+    if mask is None:
         x = np.asarray(img.convert("RGB")).astype("float32")
         k = max(2, min(x.shape[:2]) // 20)
         corners = np.concatenate([c.reshape(-1, 3) for c in (x[:k, :k], x[:k, -k:], x[-k:, :k], x[-k:, -k:])])
@@ -738,6 +755,19 @@ print(auto_crop(np.asarray(Image.open(test.path[0])))[1])
 """)
 
 md("""
+## 11b) Reliability upgrade
+Small datasets give jumpy numbers, so this step makes the model and its evaluation as reliable as the data allows:
+1. **Recovers unreadable photos**: tries OpenCV, then the patient's original eye photo through AEye's own auto-crop (step 11).
+2. **5 × 5 repeated cross-validation**: every photo is tested 5 times by a model that never saw that patient; results are averaged, with a ± range.
+3. **Three candidates**: colour model, MobileNetV2-features model, and their **ensemble** (average of both).
+4. **Mirror averaging**: each photo is scored together with its mirror image, during training and in the app.
+5. **Picks the most balanced model** (sensitivity and specificity together) and retrains it on all photos for the app.
+6. **Clear vs inconclusive**: reports how often the model is confident (risk below 40% or above 60%) and how accurate it is then; the app shows the middle zone as *inconclusive*.
+""")
+
+code(open(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "app", "reliability_cell.py"), encoding="utf-8").read())
+
+md("""
 ## 12) The web app: screening from a photo
 This launches **the same web app** that step 13 publishes, connected to the models you just trained: English / العربية switch,
 photo upload or camera, automatic eyelid crop (step 11), a result card with the anemia risk, an **estimated hemoglobin** scale,
@@ -746,12 +776,6 @@ the next step to take, and "what the AI analyzed". `share=True` creates a public
 
 code("""
 import gradio as gr
-
-def predict_prob(img_uint8):
-    X = img_uint8[None]
-    if BEST.startswith("①"): return float(model_color.predict_proba(color_features(X))[0, 1])
-    if BEST.startswith("②"): return float(model_deep.predict_proba(embed(X))[0, 1])
-    return float(cnn_prob(X)[0])
 
 # The web app UI (same code as the published web app, see step 13), using the models in memory
 CFG = json.load(open("config.json", encoding="utf-8"))      # written in step 10

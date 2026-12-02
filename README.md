@@ -53,6 +53,17 @@ For a screening tool, missing sick people is the worst error, so the app uses th
 (colour features), and we select models by cross-validation from now on. Grad-CAM also showed the CNN attending to leftover white
 backgrounds in some crops, a shortcut we will remove before retraining.
 
+### Reliability upgrade (step 11b)
+Small data gives jumpy numbers, so step 11b makes the model and its evaluation as reliable as the data allows:
+- **Recovers broken image files** with OpenCV, or from the patient's original eye photo through AEye's own auto-crop.
+- **Removes white backgrounds** that were stored as opaque images (the shortcut Grad-CAM revealed).
+- **5 × 5 repeated cross-validation**: every photo is scored five times by a model that never saw that patient; results come with a ± range.
+- **Compares colour, MobileNetV2-features and an ensemble of both**, keeps the most balanced, and retrains it on all photos.
+- **Mirror averaging**: each photo is scored with its mirror image, in training and in the app.
+- **Inconclusive zone**: a risk between 40% and 60% is shown as *inconclusive, retake or get a blood test*, and the app reports how accurate it is when it gives a clear result. Photos without enough eyelid tissue are rejected with a request to retake.
+
+Already trained in Colab? Run `app/AEye_reliability_cell.py`, then `app/AEye_UI_update_cell.py`, in the same session.
+
 ### Training charts
 <p align="center"><img src="assets/results/evaluation.png" width="100%" alt="Model comparison, confusion matrix and ROC curves"></p>
 <p align="center"><img src="assets/results/samples.png" width="100%" alt="Anemic and non-anemic eyelid crops with lab hemoglobin"></p>
@@ -91,6 +102,7 @@ Dataset crop examples: `assets/dataset-examples/`.
 | `app/app_template.py`, `app/ui_section.py` | The web app (Gradio) and its interface |
 | `app/app.py` | The generated web app, as packaged by step 13 |
 | `app/AEye_UI_update_cell.py` | Swaps the newest interface into a running Colab session |
+| `app/AEye_reliability_cell.py`, `app/reliability_cell.py` | Reliability upgrade for a running session / step 11b of the notebook |
 | `data/` | How to get the dataset, how labels are made, `results.csv` with every model's metrics |
 | `assets/results/` | Charts from the training run |
 | `assets/test-photos/`, `assets/autocrop/` | Real phone photos used to test the auto-crop, and its output |

@@ -68,7 +68,7 @@ def guide_html(i):
             f'<h2>{title}</h2><p>{body}</p></div></div>')
 
 
-MODEL_NAMES = {"①": "colour features with logistic regression", "②": "MobileNetV2 deep features with logistic regression",
+MODEL_NAMES = {"Ens": "an ensemble of colour features and MobileNetV2 features", "①": "colour features with logistic regression", "②": "MobileNetV2 deep features with logistic regression",
                "③": "fine-tuned MobileNetV2 convolutional network"}
 def model_name():
     return next((v for k, v in MODEL_NAMES.items() if str(BEST).startswith(k)), str(BEST))
@@ -77,11 +77,14 @@ def model_name():
 def _metrics_html():
     M = CFG.get("metrics", {}); cv = (CFG.get("cv") or {}).get(BEST)
     pct = lambda k: f"{M[k] * 100:.0f}%" if k in M else "-"
-    tiles = [("Accuracy", pct("Accuracy"), "on photos the model never saw"),
+    tiles = [("Accuracy", pct("Accuracy"), (f'{rel_n}x cross-validated, &plusmn;{cv["std"] * 100:.0f}' if (rel_n := (CFG.get("reliability") or {}).get("repeats")) and cv else "on photos the model never saw")),
              ("Sensitivity", pct("Sensitivity (anemic caught)"), "anemic cases detected"),
              ("Specificity", pct("Specificity"), "healthy cases cleared"),
              ("ROC-AUC", f'{M["ROC-AUC"]:.2f}' if "ROC-AUC" in M else "-", "0.5 is chance, 1.0 is perfect")]
-    if cv:
+    rel = CFG.get("reliability") or {}
+    if rel.get("clear_accuracy"):
+        tiles.append(("When clear", f'{rel["clear_accuracy"] * 100:.0f}%', f'accuracy on the {rel["clear_share"] * 100:.0f}% of photos with a clear result'))
+    elif cv:
         tiles.append(("5-fold CV", f'{cv["mean"] * 100:.0f}%', f'accuracy, &plusmn;{cv["std"] * 100:.0f} points'))
     t = "".join(f'<div class="ae-tile"><span class="k">{a}</span><span class="v">{b}</span><span class="h">{c}</span></div>'
                 for a, b, c in tiles)
@@ -124,17 +127,22 @@ NOTE_CLEAN = [("image is already a cropped eyelid", "Image was already a cropped
 def result_html(r):
     if r is None:
         return ""
+    unsure = 0.4 <= r["p"] < 0.6
     anemic = r["p"] >= 0.5
-    cls = "bad" if anemic else "good"
+    cls = "mid" if unsure else ("bad" if anemic else "good")
     pct = round(r["p"] * 100)
     C = 2 * np.pi * 52
-    head = ("Signs of anemia detected", "The inner eyelid looks paler than this model expects for normal hemoglobin.") if anemic else \
-           ("No signs of anemia", "The inner eyelid colour is within the normal range for this model.")
+    if unsure:
+        head = ("Inconclusive", "The result sits too close to the line to call. Retake the photo, or get a blood test.")
+    elif anemic:
+        head = ("Signs of anemia detected", "The inner eyelid looks paler than this model expects for normal hemoglobin.")
+    else:
+        head = ("No signs of anemia", "The inner eyelid colour is within the normal range for this model.")
     out = [f'<div class="ae-result {cls}"><div class="ae-res-top">'
            f'<svg class="ae-ring" viewBox="0 0 120 120"><circle cx="60" cy="60" r="52" class="trk"/>'
            f'<circle cx="60" cy="60" r="52" class="val" style="stroke-dasharray:{C:.1f};stroke-dashoffset:{C * (1 - r["p"]):.1f}"/>'
            f'<text x="60" y="58" class="pct">{pct}%</text><text x="60" y="76" class="lbl">anemia risk</text></svg>'
-           f'<div class="ae-res-head"><span class="ae-chip">{"Refer for blood test" if anemic else "Low risk"}</span>'
+           f'<div class="ae-res-head"><span class="ae-chip">{"Retake or test" if unsure else ("Refer for blood test" if anemic else "Low risk")}</span>'
            f'<h2>{head[0]}</h2><p>{head[1]}</p></div></div>']
     if r.get("hb") is not None:
         lo, hi = 6.0, 18.0
@@ -145,8 +153,13 @@ def result_html(r):
         out.append(f'<div class="ae-hb"><div class="row"><span>Estimated hemoglobin</span><b>{r["hb"]:.1f} g/dL</b></div>'
                    f'<div class="ae-scale">{marks}<i class="dot" style="left:{pos(r["hb"]):.1f}%"></i></div>'
                    f'<div class="row small"><span>{lo:g}</span><span>WHO anemia threshold: below {thr_txt}</span><span>{hi:g}</span></div></div>')
-    nxt = ("Get a blood hemoglobin test and an iron and nutrition check." if anemic else
+    nxt = ("Retake the photo in daylight with the eyelid pulled further down. If it stays inconclusive, get a blood test." if unsure else
+           "Get a blood hemoglobin test and an iron and nutrition check." if anemic else
            "No urgent action. Screen again if tiredness, paleness or dizziness appear.")
+    rel = CFG.get("reliability") or {}
+    if rel.get("clear_accuracy") and not unsure:
+        out.append(f'<p class="ae-note">When AEye gives a clear result, it was right {rel["clear_accuracy"] * 100:.0f}% of the time '
+                   f'in {rel.get("repeats", 5)}x{rel.get("folds", 5)} cross-validation.</p>')
     out.append(f'<div class="ae-next"><span class="k">Next step</span><p>{nxt}</p></div>')
     if r.get("note"):
         note = r["note"]
@@ -171,6 +184,10 @@ def analyze(image, use_auto_crop):
         if use_auto_crop:
             image, note = auto_crop(image)
         img = prepare(image).astype("uint8")
+        tissue = img.max(-1) > 0
+        if tissue.mean() < 0.02 or img[tissue].mean() < 35:
+            gr.Warning("We could not find enough eyelid tissue in this photo. Retake it closer, in daylight, with the lower eyelid pulled down.")
+            return (gr.update(), gr.update(), None, *[gr.update() for _ in SCREENS])
         p = float(predict_prob(img))
         hb = None
         if hb_model is not None:
@@ -307,6 +324,7 @@ footer { display: none !important; }
 /* result */
 .ae-result { background: var(--ae-s1); border: 1px solid var(--ae-line); border-radius: 20px; padding: 24px; --c: var(--ae-good); --cs: var(--ae-good-s); }
 .ae-result.bad { --c: var(--ae-bad); --cs: var(--ae-bad-s); }
+.ae-result.mid { --c: #F2B56B; --cs: rgba(242,181,107,.12); }
 .ae-res-top { display: flex; gap: 22px; align-items: center; flex-wrap: wrap; }
 .ae-ring { width: 128px; height: 128px; flex: none; }
 .ae-ring .trk { fill: none; stroke: var(--ae-line2); stroke-width: 9; }
