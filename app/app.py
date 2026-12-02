@@ -173,7 +173,24 @@ def segment_conjunctiva(rgb):
     m = lbl == (np.argmax(ndimage.sum(m, lbl, range(1, n + 1))) + 1)   # largest connected region
     if not 0.02 < m.mean() < 0.85:
         return None
-    out = rgb.copy(); out[~m] = 0
+    # Make it look like the hand-made dataset crops: smooth outline, no light reflections, softer detail
+    from PIL import ImageFilter
+    sm = ndimage.gaussian_filter(m.astype(float), sigma=max(2.0, min(m.shape) / 60)) > 0.5
+    sm = ndimage.binary_opening(sm, structure=np.ones((5, 5)))
+    lbl, n = ndimage.label(sm)
+    if n:
+        sm = ndimage.binary_erosion(lbl == (np.argmax(ndimage.sum(sm, lbl, range(1, n + 1))) + 1), iterations=2)
+    if sm.sum() < 0.5 * m.sum():
+        sm = m                                                  # smoothing went wrong: keep the raw mask
+    glare = sm & (L > 82) & (np.hypot(a, lab[..., 2]) < 32)     # shiny white reflections on wet tissue
+    glare = ndimage.binary_dilation(glare, iterations=2) & sm
+    out = rgb.astype("float32")
+    if glare.any() and (sm & ~glare).any():                     # fill reflections with the nearest normal tissue colour
+        iy, ix = ndimage.distance_transform_edt(~(sm & ~glare), return_distances=False, return_indices=True)
+        out[glare] = out[iy[glare], ix[glare]]
+    out = np.asarray(Image.fromarray(out.clip(0, 255).astype("uint8")).filter(
+        ImageFilter.GaussianBlur(max(0.8, min(m.shape) / 400)))).copy()
+    out[~sm] = 0
     return out
 
 
