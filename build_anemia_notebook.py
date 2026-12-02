@@ -738,10 +738,10 @@ print(auto_crop(np.asarray(Image.open(test.path[0])))[1])
 """)
 
 md("""
-## 12) The app: screening from a photo
-Pull down the lower eyelid and take a photo (upload or webcam). With **Auto-crop** on, the app finds the eyelid and isolates the
-pink tissue (step 11) so the photo looks like the training images. The heatmap image shows **exactly what the model analyzed**. You get the anemia risk, an **estimated hemoglobin value**, and advice.
-`share=True` creates a public link for phones and judges.
+## 12) The web app: screening from a photo
+This launches **the same web app** that step 13 publishes, connected to the models you just trained: English / العربية switch,
+photo upload or camera, automatic eyelid crop (step 11), a result card with the anemia risk, an **estimated hemoglobin** scale,
+the next step to take, and "what the AI analyzed". `share=True` creates a public link (valid ~72 h) for phones and judges.
 """)
 
 code("""
@@ -753,44 +753,12 @@ def predict_prob(img_uint8):
     if BEST.startswith("②"): return float(model_deep.predict_proba(embed(X))[0, 1])
     return float(cnn_prob(X)[0])
 
-def screen(image, use_auto_crop=True):
-    if image is None:
-        return None, None, "Please upload a photo of the inner lower eyelid."
-    crop_note = ""
-    if use_auto_crop:
-        image, crop_note = auto_crop(image)
-        crop_note = f"\\n\\n_Auto-crop: {crop_note}_"
-    img = prepare(image).astype("uint8")
-    p = predict_prob(img)
-    txt = ""
-    if hb_model is not None:
-        hb_est = float(hb_model.predict(np.hstack([embed(img[None]), color_features(img[None])]))[0])
-        txt = f"**Estimated hemoglobin:** ~{hb_est:.1f} g/dL (WHO anemia threshold: {HB_THRESHOLD or '12 women / 13 men'} g/dL)\\n\\n"
-    if p >= 0.5:
-        txt = (f"### 🔴 Likely ANEMIC ({p*100:.0f}%)\\n" + txt +
-               "➡️ Refer for a blood hemoglobin test and nutritional / iron assessment.\\n\\n"
-               f"**النتيجة: احتمال فقر الدم ({p*100:.0f}%)**، يُنصح بإجراء تحليل الهيموغلوبين")
-    else:
-        txt = (f"### 🟢 Likely NOT anemic ({(1-p)*100:.0f}%)\\n" + txt +
-               "Re-check if symptoms (tiredness, paleness, dizziness) appear.\\n\\n"
-               f"**النتيجة: على الأرجح لا يوجد فقر دم ({(1-p)*100:.0f}%)**")
-    txt += crop_note + "\\n\\n_⚠️ Screening aid only, not a medical diagnosis._"
-    heat = (overlay(img, gradcam(img)) * 255).astype("uint8")
-    return {"Anemic / فقر دم": p, "Normal / طبيعي": 1 - p}, heat, txt
-
-demo = gr.Interface(
-    fn=screen,
-    inputs=[gr.Image(type="numpy", image_mode="RGBA", sources=["upload", "webcam"], label="Eye photo, lower eyelid pulled down / صورة العين"),
-            gr.Checkbox(value=True, label="Auto-crop the eyelid (MediaPipe) / قص الجفن تلقائياً")],
-    outputs=[gr.Label(num_top_classes=2, label="Result / النتيجة"),
-             gr.Image(label="What the AI analyzed + where it looked (Grad-CAM)"), gr.Markdown()],
-    examples=[[p, True] for p in sorted(glob.glob("examples/*.png"))],
-    title="👁️ AnemiaEye: needle-free anemia screening",
-    description=(f"Gently pull down the lower eyelid and take a close, well-lit photo (no flash). "
-                 f"Model: {BEST} | Test accuracy **{results.loc[BEST, 'Accuracy']*100:.1f}%** | "
-                 f"ROC-AUC **{results.loc[BEST, 'ROC-AUC']:.2f}** | Trained on {int(df.is_original.sum())} conjunctiva photos"),
-)
-demo.launch(share=True)
+# The web app UI (same code as the published web app, see step 13), using the models in memory
+CFG = json.load(open("config.json", encoding="utf-8"))      # written in step 10
+HERE = os.getcwd()
+UI_PY = r\'\'\'@@UI_PY@@\'\'\'
+exec(UI_PY)
+demo.launch(share=True, **_launch_kw)
 """)
 
 
@@ -817,6 +785,11 @@ _here = _os.path.dirname(_os.path.abspath(__file__))
 _template = open(_os.path.join(_here, "app", "app_template.py"), encoding="utf-8").read()
 APP_PY = _template.replace("# @@CORE@@", "\n\n\n".join(_found[n] for n in _CORE_NAMES))
 open(_os.path.join(_here, "app", "app.py"), "w", encoding="utf-8").write(APP_PY)
+UI_PY = _template.split("# @@UI_START@@")[1].split("# @@UI_END@@")[0]
+assert "\'\'\'" not in UI_PY
+for _c in cells:
+    if "@@UI_PY@@" in _c["source"]:
+        _c["source"] = _c["source"].replace("@@UI_PY@@", UI_PY)
 assert "\'\'\'" not in APP_PY and not APP_PY.rstrip().endswith("\\")
 
 md("""

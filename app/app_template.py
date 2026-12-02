@@ -68,107 +68,261 @@ except Exception as e:
 # @@CORE@@
 
 
-# ---------------- app logic ----------------
-RTL = lambda html: f'<div dir="rtl" style="text-align:right">{html}</div>'
+# @@UI_START@@
+# ---------------- web app UI (the same code runs in Colab step 12 and in the published web app) ----------------
+import os, json, inspect, html as _html
+import numpy as np
+import gradio as gr
+from PIL import Image
 
-def analyze(image, use_auto_crop):
+T = {
+    "en": dict(
+        dir="ltr", title="Check for anemia with one photo",
+        subtitle="No needle, no lab. The AI looks at the inside of the lower eyelid, where pale tissue is a classic sign of anemia, and estimates the risk in seconds.",
+        steps=["Gently pull the lower eyelid down", "Take a close photo in good light", "Get the result in seconds"],
+        photo="Eye photo", autocrop="Find the eyelid automatically", analyze="Analyze photo",
+        empty_t="Your result will appear here", empty_s="Upload or take a photo, then tap <b>Analyze photo</b>. No photo? Try one of the examples.",
+        anemic="Signs of anemia", normal="No signs of anemia", risk="anemia risk",
+        hb="Estimated hemoglobin", thr="WHO anemia threshold", thr_sex="below 12 g/dL (women) or 13 g/dL (men)",
+        next="Next step", next_a="Get a blood hemoglobin test and an iron / nutrition check.",
+        next_n="No urgent action. Check again if tiredness, paleness or dizziness appear.",
+        saw="What the AI analyzed", crop="Auto-crop", need_photo="Please upload or take a photo first.",
+        disclaimer="Screening aid only, not a medical diagnosis. Always confirm a result with a blood test.",
+        tips=["<b>Daylight</b> or a bright room. No flash.", "Wash your hands, then gently <b>pull the lower eyelid down</b> so the pink inner part shows.",
+              "Look <b>up</b>, hold the phone <b>10–15 cm</b> away and take a sharp photo.",
+              "Check <b>What the AI analyzed</b> shows pink eyelid tissue. If not, take the photo again."],
+        m_acc="Accuracy", m_sens="Sensitivity", m_spec="Specificity", m_auc="ROC-AUC", m_cv="5-fold CV",
+        sens_hint="anemic cases caught", spec_hint="healthy cases cleared", acc_hint="on unseen photos",
+        model="Model", data="Dataset", task="Task", task_v="Image classification: anemic vs. not anemic",
+        how="How it works", how_v="The eyelid is cropped automatically (MediaPipe face landmarks or iris detection, then colour segmentation), the background is removed, and the model measures how pale the tissue is. The heatmap shows which area drove the decision (Grad-CAM).",
+        lim="Limitations", lim_v="Trained on a limited population; lighting and camera change colours. Use it to decide who needs a blood test, not to diagnose.",
+        photos="photos"),
+    "ar": dict(
+        dir="rtl", title="افحص فقر الدم بصورة واحدة",
+        subtitle="بدون إبرة وبدون مختبر. يفحص الذكاء الاصطناعي باطن الجفن السفلي، حيث يُعدّ شحوب النسيج علامة معروفة لفقر الدم، ويقدّر الخطر خلال ثوانٍ.",
+        steps=["اسحب الجفن السفلي للأسفل بلطف", "التقط صورة قريبة في إضاءة جيدة", "احصل على النتيجة خلال ثوانٍ"],
+        photo="صورة العين", autocrop="اعثر على الجفن تلقائياً", analyze="حلّل الصورة",
+        empty_t="ستظهر النتيجة هنا", empty_s="ارفع صورة أو التقطها، ثم اضغط <b>حلّل الصورة</b>. لا توجد صورة؟ جرّب أحد الأمثلة.",
+        anemic="توجد علامات فقر دم", normal="لا توجد علامات فقر دم", risk="احتمال فقر الدم",
+        hb="الهيموغلوبين التقديري", thr="حد فقر الدم (منظمة الصحة العالمية)", thr_sex="أقل من 12 غ/دل (للنساء) أو 13 غ/دل (للرجال)",
+        next="الخطوة التالية", next_a="أجرِ تحليل دم للهيموغلوبين وفحصاً للحديد والتغذية.",
+        next_n="لا حاجة لإجراء عاجل. أعد الفحص عند ظهور تعب أو شحوب أو دوخة.",
+        saw="ما حلّله الذكاء الاصطناعي", crop="القص التلقائي", need_photo="ارفع صورة أو التقطها أولاً.",
+        disclaimer="أداة فحص أولي وليست تشخيصاً طبياً. أكّد أي نتيجة دائماً بتحليل دم.",
+        tips=["<b>ضوء النهار</b> أو غرفة مضاءة جيداً، بدون فلاش.", "اغسل يديك، ثم <b>اسحب الجفن السفلي</b> بلطف حتى يظهر الجزء الوردي الداخلي.",
+              "انظر <b>للأعلى</b>، وأمسك الهاتف على بعد <b>10–15 سم</b> والتقط صورة واضحة.",
+              "تأكد أن <b>ما حلّله الذكاء الاصطناعي</b> يُظهر نسيج الجفن الوردي، وإلا أعد التصوير."],
+        m_acc="الدقة", m_sens="الحساسية", m_spec="النوعية", m_auc="ROC-AUC", m_cv="تحقق خماسي",
+        sens_hint="حالات فقر الدم المكتشفة", spec_hint="الحالات السليمة المؤكدة", acc_hint="على صور لم يرها النموذج",
+        model="النموذج", data="البيانات", task="المهمة", task_v="تصنيف الصور: فقر دم أو لا",
+        how="كيف يعمل", how_v="يُقصّ الجفن تلقائياً (معالم الوجه عبر MediaPipe أو اكتشاف القزحية، ثم تجزئة الألوان)، وتُزال الخلفية، ثم يقيس النموذج مدى شحوب النسيج. تُظهر الخريطة الحرارية المنطقة التي اعتمد عليها القرار.",
+        lim="القيود", lim_v="دُرّب على فئة سكانية محدودة، والإضاءة والكاميرا تغيّران الألوان. استخدمه لتحديد من يحتاج تحليل دم، لا للتشخيص.",
+        photos="صورة"),
+}
+LANGS = {"English": "en", "العربية": "ar"}
+NOTE_AR = [("image is already a cropped eyelid", "الصورة مقصوصة للجفن مسبقاً"),
+           ("face found → cropped below the lower eyelid", "عُثر على الوجه ← قُصّت المنطقة تحت الجفن السفلي"),
+           ("no full face → found the iris, searching just below it", "لا يظهر الوجه كاملاً ← عُثر على القزحية والبحث تحتها"),
+           ("no face or iris found → using the whole photo", "لم يُعثر على وجه أو قزحية ← استُخدمت الصورة كاملة"),
+           ("could not isolate the pink tissue → using the crop as it is", "تعذّر عزل النسيج الوردي ← استُخدمت الصورة كما هي"),
+           ("pink tissue isolated", "عُزل النسيج الوردي"), ("; ", "، ")]
+code_of = lambda lang: LANGS.get(lang, "en")
+
+
+def hero_html(lang):
+    t = T[code_of(lang)]
+    steps = "".join(f'<li><span class="ae-num">{i + 1}</span>{s}</li>' for i, s in enumerate(t["steps"]))
+    return (f'<div class="ae-hero" dir="{t["dir"]}"><h1>{t["title"]}</h1><p class="ae-sub">{t["subtitle"]}</p>'
+            f'<ol class="ae-steps">{steps}</ol></div>')
+
+
+def empty_html(lang):
+    t = T[code_of(lang)]
+    return (f'<div class="ae-card ae-empty" dir="{t["dir"]}"><div class="ae-empty-icon">👁️</div>'
+            f'<h3>{t["empty_t"]}</h3><p>{t["empty_s"]}</p></div>')
+
+
+def result_html(r, lang):
+    """r = dict(p=probability anemic, hb=estimated Hb or None, note=auto-crop note)."""
+    if r is None:
+        return empty_html(lang)
+    t = T[code_of(lang)]
+    anemic = r["p"] >= 0.5
+    cls, status = ("ae-bad", t["anemic"]) if anemic else ("ae-good", t["normal"])
+    pct = round(r["p"] * 100)
+    out = [f'<div class="ae-card ae-result {cls}" dir="{t["dir"]}">',
+           f'<div class="ae-top"><div class="ae-ring" style="--p:{pct}"><div><b><bdi dir="ltr">{pct}%</bdi></b><small>{t["risk"]}</small></div></div>',
+           f'<div class="ae-status"><span class="ae-pill">{status}</span>']
+    if r.get("hb") is not None:
+        lo, hi = 6.0, 18.0
+        pos = lambda v: max(0.0, min(100.0, (v - lo) / (hi - lo) * 100))
+        thr_lines = ([HB_THRESHOLD] if HB_THRESHOLD else [12.0, 13.0])
+        marks = "".join(f'<i class="ae-thr" style="--x:{pos(v)}%"></i>' for v in thr_lines)
+        thr_txt = f"{HB_THRESHOLD:g} g/dL" if HB_THRESHOLD else t["thr_sex"]
+        out.append(f'<div class="ae-hb"><div class="ae-hb-head"><span>{t["hb"]}</span><b><bdi dir="ltr">{r["hb"]:.1f} g/dL</bdi></b></div>'
+                   f'<div class="ae-scale" dir="ltr">{marks}<i class="ae-dot" style="--x:{pos(r["hb"])}%"></i></div>'
+                   f'<div class="ae-scale-lbl" dir="ltr"><span>{lo:g}</span><span>{hi:g} g/dL</span></div>'
+                   f'<small>{t["thr"]}: {thr_txt}</small></div>')
+    out.append('</div></div>')
+    out.append(f'<div class="ae-next"><b>{t["next"]}</b><p>{t["next_a"] if anemic else t["next_n"]}</p></div>')
+    if r.get("note"):
+        note = r["note"]
+        if code_of(lang) == "ar":
+            for en, ar in NOTE_AR:
+                note = note.replace(en, ar)
+        out.append(f'<p class="ae-note">{t["crop"]}: {_html.escape(note)}</p>')
+    out.append(f'<p class="ae-disclaimer">⚠️ {t["disclaimer"]}</p></div>')
+    return "".join(out)
+
+
+def tips_html(lang):
+    t = T[code_of(lang)]
+    icons = ["☀️", "👆", "📱", "🔍"]
+    items = "".join(f'<div class="ae-tip"><span>{icons[i]}</span><p>{s}</p></div>' for i, s in enumerate(t["tips"]))
+    return f'<div class="ae-tips" dir="{t["dir"]}">{items}</div>'
+
+
+def about_html(lang):
+    t = T[code_of(lang)]
+    M = CFG.get("metrics", {}); cv = (CFG.get("cv") or {}).get(BEST)
+    f = lambda k: f"{M[k] * 100:.0f}%" if k in M else "–"
+    tiles = [(t["m_acc"], f("Accuracy"), t["acc_hint"]), (t["m_sens"], f("Sensitivity (anemic caught)"), t["sens_hint"]),
+             (t["m_spec"], f("Specificity"), t["spec_hint"]),
+             (t["m_auc"], f'{M["ROC-AUC"]:.2f}' if "ROC-AUC" in M else "–", "0.5 = chance · 1.0 = perfect")]
+    if cv:
+        tiles.append((t["m_cv"], f'{cv["mean"] * 100:.0f}% ± {cv["std"] * 100:.0f}', ""))
+    tiles_h = "".join(f'<div class="ae-tile"><small>{a}</small><b>{b}</b><span>{c}</span></div>' for a, b, c in tiles)
+    rows = [(t["task"], t["task_v"]), (t["model"], _html.escape(BEST)),
+            (t["data"], f'{CFG.get("n_photos", "?")} {t["photos"]} · {_html.escape(str(CFG.get("dataset", "")))}'),
+            (t["how"], t["how_v"]), (t["lim"], t["lim_v"])]
+    rows_h = "".join(f'<div class="ae-row"><b>{a}</b><p>{b}</p></div>' for a, b in rows)
+    return f'<div class="ae-about" dir="{t["dir"]}"><div class="ae-tiles">{tiles_h}</div>{rows_h}</div>'
+
+
+def analyze(image, use_auto_crop, lang):
     if image is None:
-        return None, None, "⬆️ Upload or take a photo first. / ارفع صورة أو التقطها أولاً."
+        gr.Warning(T[code_of(lang)]["need_photo"])
+        return empty_html(lang), None, None
     note = ""
     if use_auto_crop:
         image, note = auto_crop(image)
     img = prepare(image).astype("uint8")
-    p = predict_prob(img)
-    hb_txt = ""
+    p = float(predict_prob(img))
+    hb = None
     if hb_model is not None:
-        hb_est = float(hb_model.predict(np.hstack([embed(img[None]), color_features(img[None])]))[0])
-        thr = HB_THRESHOLD or "12 (women) / 13 (men)"
-        hb_txt = f"**Estimated hemoglobin / الهيموغلوبين التقديري:** ~{hb_est:.1f} g/dL (anemia below {thr} g/dL)\n\n"
-    if p >= 0.5:
-        txt = (f"## 🔴 Likely ANEMIC ({p*100:.0f}%)\n" + RTL(f"<b>احتمال فقر الدم ({p*100:.0f}%)</b>") + "\n\n" + hb_txt +
-               "**Next step:** refer for a blood hemoglobin test and an iron / nutrition assessment.\n\n" +
-               RTL("<b>الخطوة التالية:</b> يُنصح بإجراء تحليل الهيموغلوبين وتقييم الحديد والتغذية."))
-    else:
-        txt = (f"## 🟢 Likely NOT anemic ({(1-p)*100:.0f}%)\n" + RTL(f"<b>على الأرجح لا يوجد فقر دم ({(1-p)*100:.0f}%)</b>") + "\n\n" + hb_txt +
-               "**Next step:** no urgent action. Re-check if tiredness, paleness or dizziness appear.\n\n" +
-               RTL("<b>الخطوة التالية:</b> لا حاجة لإجراء عاجل. أعد الفحص عند ظهور تعب أو شحوب أو دوخة."))
-    if note:
-        txt += f"\n\n<small>Auto-crop: {note}</small>"
-    txt += "\n\n<small>⚠️ Screening aid only, not a medical diagnosis.</small>\n" + RTL("<small>⚠️ أداة فحص أولي وليست تشخيصاً طبياً.</small>")
+        hb = float(np.clip(hb_model.predict(np.hstack([embed(img[None]), color_features(img[None])]))[0], 4.0, 20.0))
+    r = dict(p=p, hb=hb, note=note)
     heat = (overlay(img, gradcam(img)) * 255).astype("uint8")
-    return {"Anemic / فقر دم": p, "Normal / طبيعي": 1 - p}, heat, txt
+    heat[img.max(-1) == 0] = 0                                   # colour the tissue only, keep the background black
+    return result_html(r, lang), heat, r
 
 
-M = CFG.get("metrics", {})
-pct = lambda k: f"{M[k]*100:.1f}%" if k in M else "n/a"
-cv = CFG.get("cv", {}).get(BEST)
-ABOUT = f"""
-### The model / النموذج
-| Item | Details |
-|---|---|
-| **Task** | Binary image classification: anemic vs. not anemic |
-| **Model used** | {BEST} |
-| **Dataset** | {CFG.get('n_photos', '?')} conjunctiva photos ({CFG.get('dataset', '')}) |
-| **Label** | Anemic if hemoglobin is below the WHO threshold ({HB_THRESHOLD or '12 g/dL women / 13 g/dL men'}{' g/dL' if HB_THRESHOLD else ''}) |
-| **Test accuracy** | **{pct('Accuracy')}** (on photos never seen in training) |
-| **Sensitivity** (anemic cases caught) | {pct('Sensitivity (anemic caught)')} |
-| **Specificity** | {pct('Specificity')} |
-| **ROC-AUC** | {M.get('ROC-AUC', float('nan')):.3f} |
-{f"| **5-fold cross-validation** | {cv['mean']*100:.1f}% ± {cv['std']*100:.1f}% |" if cv else ""}
+def switch_language(lang, r):
+    t = T[code_of(lang)]
+    return (hero_html(lang), gr.update(label=t["photo"]), gr.update(label=t["autocrop"]), gr.update(value=t["analyze"]),
+            result_html(r, lang), gr.update(label=t["saw"]), tips_html(lang), about_html(lang),
+            f'<p class="ae-footer" dir="{t["dir"]}">{t["disclaimer"]}</p>')
 
-**How it works:** the photo is cropped to the inner eyelid (MediaPipe face landmarks + color segmentation), the background is removed,
-and the model measures how pale the tissue is. The heatmap shows which part of the image drove the decision (Grad-CAM).
 
-**Limitations:** trained on one population; lighting affects color. This is a screening aid, not a diagnosis:
-a positive result should be confirmed with a blood test.
-
-<div dir="rtl" style="text-align:right"><b>القيود:</b> دُرّب النموذج على فئة سكانية واحدة، والإضاءة تؤثر على اللون. هذه أداة فحص أولي وليست تشخيصاً؛ يجب تأكيد النتيجة بتحليل دم.</div>
+CSS = """
+.gradio-container {max-width: 1040px !important; margin: 0 auto !important; padding-top: 8px !important;}
+footer {display: none !important;}
+#ae-top {align-items: center; justify-content: space-between; border-bottom: 1px solid var(--border-color-primary); padding-bottom: 10px;}
+#ae-top {flex-wrap: nowrap !important; gap: 8px;}
+#ae-brand {flex: 1 1 auto !important; min-width: 130px !important;}
+#ae-lang {flex: 0 0 auto !important;}
+.ae-brand {font-weight: 800; font-size: 1.25rem; letter-spacing: -0.01em; color: var(--body-text-color); white-space: nowrap;}
+.ae-brand span {color: #e11d48;}
+#ae-lang {min-width: 0 !important; width: auto !important;}
+#ae-lang .wrap {gap: 4px !important; flex-wrap: nowrap !important;}
+.ae-hero {padding: 18px 2px 8px;}
+.ae-hero h1 {font-size: clamp(1.6rem, 4.5vw, 2.4rem); line-height: 1.15; margin: 0 0 10px; letter-spacing: -0.02em; color: var(--body-text-color);}
+.ae-sub {font-size: 1.02rem; color: var(--body-text-color-subdued); max-width: 62ch; margin: 0 0 16px; line-height: 1.55;}
+.ae-steps {display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; list-style: none; padding: 0; margin: 0;}
+.ae-steps li {display: flex; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid var(--border-color-primary);
+  border-radius: 12px; background: var(--block-background-fill); font-size: .95rem; color: var(--body-text-color);}
+.ae-num {flex: none; width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; font-weight: 700;
+  font-size: .85rem; background: #ffe4e6; color: #be123c;}
+#ae-analyze {font-size: 1.05rem !important; padding: 14px !important; border-radius: 12px !important;
+  background: #e11d48 !important; color: #fff !important; border: none !important;}
+#ae-analyze:hover {background: #be123c !important;}
+.ae-card {border: 1px solid var(--border-color-primary); border-radius: 16px; padding: 20px; background: var(--block-background-fill);}
+.ae-empty {text-align: center; padding: 44px 20px; color: var(--body-text-color-subdued);}
+.ae-empty-icon {font-size: 2.4rem; margin-bottom: 6px; opacity: .7;}
+.ae-empty h3 {margin: 4px 0 6px; color: var(--body-text-color); font-size: 1.15rem;}
+.ae-empty p {margin: 0 auto; max-width: 34ch; line-height: 1.5;}
+.ae-result {--c: #16a34a; --soft: #dcfce7; --ink: #166534;}
+.ae-result.ae-bad {--c: #e11d48; --soft: #ffe4e6; --ink: #9f1239;}
+.ae-top {display: flex; gap: 18px; align-items: center; flex-wrap: wrap;}
+.ae-ring {--p: 0; flex: none; width: 116px; height: 116px; border-radius: 50%; display: grid; place-items: center;
+  background: conic-gradient(var(--c) calc(var(--p) * 1%), var(--border-color-primary) 0);}
+.ae-ring > div {width: 90px; height: 90px; border-radius: 50%; background: var(--block-background-fill); display: grid;
+  place-content: center; text-align: center;}
+.ae-ring b {font-size: 1.6rem; line-height: 1; color: var(--body-text-color);}
+.ae-ring small {font-size: .68rem; color: var(--body-text-color-subdued); margin-top: 3px; line-height: 1.2; padding: 0 8px;}
+.ae-status {flex: 1; min-width: 200px;}
+.ae-pill {display: inline-block; font-weight: 700; font-size: 1.12rem; padding: 6px 14px; border-radius: 999px;
+  background: var(--soft); color: var(--ink);}
+.ae-hb {margin-top: 14px;}
+.ae-hb-head {display: flex; justify-content: space-between; align-items: baseline; gap: 8px; color: var(--body-text-color);}
+.ae-hb-head b {font-size: 1.15rem;}
+.ae-scale {position: relative; height: 10px; border-radius: 999px; margin: 10px 0 4px;
+  background: linear-gradient(90deg, #fca5a5 0%, #fde68a 50%, #86efac 70%, #4ade80 100%);}
+.ae-thr {position: absolute; left: var(--x); top: -4px; width: 2px; height: 18px; background: var(--body-text-color); opacity: .55;}
+.ae-dot {position: absolute; left: var(--x); top: 50%; width: 18px; height: 18px; border-radius: 50%; transform: translate(-50%, -50%);
+  background: var(--block-background-fill); border: 4px solid var(--body-text-color);}
+.ae-scale-lbl {display: flex; justify-content: space-between; font-size: .75rem; color: var(--body-text-color-subdued);}
+.ae-hb small {display: block; color: var(--body-text-color-subdued); margin-top: 4px;}
+.ae-next {margin-top: 16px; padding: 12px 14px; border-radius: 12px; background: var(--soft);}
+.ae-next b {color: var(--ink);} .ae-next p {margin: 4px 0 0; color: var(--ink);}
+.ae-note {font-size: .8rem; color: var(--body-text-color-subdued); margin: 12px 0 0;}
+.ae-disclaimer {font-size: .8rem; color: var(--body-text-color-subdued); margin: 6px 0 0;}
+.ae-tips {display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px;}
+.ae-tip {display: flex; gap: 10px; align-items: flex-start; padding: 12px; border-radius: 12px; border: 1px solid var(--border-color-primary);}
+.ae-tip span {font-size: 1.3rem;} .ae-tip p {margin: 0; line-height: 1.45; color: var(--body-text-color);}
+.ae-tiles {display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-bottom: 14px;}
+.ae-tile {padding: 12px; border-radius: 12px; border: 1px solid var(--border-color-primary); display: flex; flex-direction: column; gap: 2px;}
+.ae-tile small {color: var(--body-text-color-subdued);} .ae-tile b {font-size: 1.45rem; color: var(--body-text-color);}
+.ae-tile span {font-size: .75rem; color: var(--body-text-color-subdued);}
+.ae-row {padding: 10px 0; border-top: 1px solid var(--border-color-primary);}
+.ae-row b {color: var(--body-text-color);} .ae-row p {margin: 4px 0 0; color: var(--body-text-color-subdued); line-height: 1.5;}
+.ae-footer {text-align: center; font-size: .8rem; color: var(--body-text-color-subdued); margin: 8px 0 18px;}
 """
 
-HOW_TO = """
-### How to take the photo
-1. Use **daylight** or a bright room. **No flash.**
-2. Wash your hands. Gently **pull the lower eyelid down** with one finger so the pink inner part is visible.
-3. Hold the phone **10–15 cm** from the eye and take a sharp photo.
-4. Keep **Auto-crop** on: the app finds the eyelid for you. Check the result image shows pink eyelid tissue; if not, retake the photo.
-
-<div dir="rtl" style="text-align:right">
-<h3>طريقة التصوير</h3>
-<ol>
-<li>استخدم <b>ضوء النهار</b> أو غرفة مضاءة جيداً، <b>بدون فلاش</b>.</li>
-<li>اغسل يديك، ثم <b>اسحب الجفن السفلي</b> للأسفل بلطف بإصبع واحد حتى يظهر الجزء الوردي الداخلي.</li>
-<li>أمسك الهاتف على بعد <b>10–15 سم</b> من العين والتقط صورة واضحة.</li>
-<li>أبقِ <b>القص التلقائي</b> مفعّلاً، وتأكد أن الصورة الناتجة تُظهر نسيج الجفن الوردي؛ وإلا أعد التصوير.</li>
-</ol></div>
-"""
-
-THEME = gr.themes.Soft(primary_hue="rose", secondary_hue="slate")
-CSS = ".gradio-container {max-width: 1000px !important; margin: auto;} footer {display: none !important;}"
+THEME = gr.themes.Soft(primary_hue="rose", secondary_hue="slate", neutral_hue="slate", radius_size="lg",
+                       font=[gr.themes.GoogleFont("Inter"), gr.themes.GoogleFont("Noto Sans Arabic"), "system-ui", "sans-serif"])
 _blocks_kw = dict(theme=THEME, css=CSS) if "theme" in inspect.signature(gr.Blocks.__init__).parameters else {}
 _launch_kw = {} if _blocks_kw else dict(theme=THEME, css=CSS)
-EXAMPLES = sorted(os.path.join(HERE, "examples", f) for f in os.listdir(os.path.join(HERE, "examples")))
+_ex_dir = os.path.join(HERE, "examples")
+EXAMPLES = sorted(os.path.join(_ex_dir, f) for f in os.listdir(_ex_dir)) if os.path.isdir(_ex_dir) else []
 
-with gr.Blocks(title="AnemiaEye", **_blocks_kw) as demo:
-    gr.Markdown("# 👁️ AnemiaEye\n**Needle-free anemia screening from a photo of the inner eyelid**\n" +
-                RTL("فحص فقر الدم من صورة باطن الجفن، بدون إبرة"))
-    with gr.Tabs():
-        with gr.Tab("🔍 Screen · فحص"):
-            with gr.Row():
-                with gr.Column():
-                    inp = gr.Image(type="numpy", image_mode="RGBA", sources=["upload", "webcam"],
-                                   label="1. Eye photo · صورة العين")
-                    auto = gr.Checkbox(value=True, label="Auto-crop the eyelid / قص الجفن تلقائياً")
-                    btn = gr.Button("2. Analyze / حلّل", variant="primary", size="lg")
-                    gr.Examples(examples=EXAMPLES, inputs=[inp], label="No photo? Try one · جرّب مثالاً")
-                with gr.Column():
-                    out_label = gr.Label(num_top_classes=2, label="Result / النتيجة")
-                    out_md = gr.Markdown()
-                    out_img = gr.Image(label="What the AI saw · ما رآه النموذج")
-            btn.click(analyze, inputs=[inp, auto], outputs=[out_label, out_img, out_md])
-        with gr.Tab("📸 Tips · تصوير"):
-            gr.Markdown(HOW_TO)
-        with gr.Tab("ℹ️ About · عن"):
-            gr.Markdown(ABOUT)
+with gr.Blocks(title="AnemiaEye: anemia screening from an eye photo", **_blocks_kw) as demo:
+    last = gr.State(None)
+    with gr.Row(elem_id="ae-top"):
+        gr.HTML('<div class="ae-brand">👁️ Anemia<span>Eye</span></div>', elem_id="ae-brand")
+        lang = gr.Radio(list(LANGS), value="English", show_label=False, container=False, elem_id="ae-lang")
+    hero = gr.HTML(hero_html("English"))
+    with gr.Row(equal_height=False):
+        with gr.Column(scale=1, min_width=300):
+            inp = gr.Image(type="numpy", image_mode="RGBA", sources=["upload", "webcam"], label=T["en"]["photo"], height=330)
+            auto = gr.Checkbox(value=True, label=T["en"]["autocrop"])
+            btn = gr.Button(T["en"]["analyze"], variant="primary", size="lg", elem_id="ae-analyze")
+        with gr.Column(scale=1, min_width=300):
+            res = gr.HTML(empty_html("English"), elem_id="ae-res")
+            saw = gr.Image(label=T["en"]["saw"], interactive=False, height=240)
+    if EXAMPLES:
+        gr.Examples(examples=EXAMPLES, inputs=[inp], label="No photo? Try an example · جرّب مثالاً", examples_per_page=8)
+    with gr.Accordion("📸 How to take a good photo · طريقة التصوير", open=False):
+        tips = gr.HTML(tips_html("English"))
+    with gr.Accordion("ℹ️ About the model · عن النموذج", open=False):
+        about = gr.HTML(about_html("English"))
+    foot = gr.HTML(f'<p class="ae-footer">{T["en"]["disclaimer"]}</p>')
+
+    SCROLL_JS = ("() => { const el = document.querySelector('#ae-res');"
+                 " if (el && window.innerWidth < 800) el.scrollIntoView({behavior: 'smooth', block: 'start'}); }")
+    btn.click(analyze, inputs=[inp, auto, lang], outputs=[res, saw, last]).then(None, None, None, js=SCROLL_JS)
+    lang.change(switch_language, inputs=[lang, last], outputs=[hero, inp, auto, btn, res, saw, tips, about, foot])
+# @@UI_END@@
 
 if __name__ == "__main__":
     demo.launch(**_launch_kw)
