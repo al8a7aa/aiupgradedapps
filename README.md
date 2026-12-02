@@ -1,3 +1,21 @@
+# Hackathon medical AI notebooks
+
+- **`AnemiaEye.ipynb`** (main project): needle-free anemia screening from a photo of the inner eyelid (CP-AnemiC dataset)
+- `MalariaScan.ipynb` (backup): malaria detection from blood-cell images
+
+## 👁️ AnemiaEye: quick start (Google Colab)
+1. Download the dataset zip: https://data.mendeley.com/datasets/m53vz6b7fx → **Download All**
+2. Open `AnemiaEye.ipynb` in Colab → **Runtime → Change runtime type → T4 GPU**
+3. Run the cells in order; upload the zip when asked
+4. The notebook auto-detects images + the hemoglobin spreadsheet (label = Hb < 11 g/dL, WHO threshold for children 6–59 months).
+   If detection fails, set `HB_COLUMN` / `ID_COLUMN` in the CONFIG cell.
+5. It compares 3 models (color features, CNN features, fine-tuned CNN), picks the best on validation, reports test accuracy,
+   sensitivity/specificity, AUC, 5-fold CV, Grad-CAM, and launches a Gradio app with a public link.
+
+Slide images produced: `samples.png`, `hb_distribution.png`, `evaluation.png`, `gradcam.png`.
+
+---
+
 # 🦟 MalariaScan: AI malaria screening from blood smear images
 
 A hackathon project: a CNN (MobileNetV2 transfer learning) that classifies a single blood-cell image as

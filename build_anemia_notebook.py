@@ -1,0 +1,477 @@
+"""Generates AnemiaEye.ipynb (Google Colab notebook). Run: python build_anemia_notebook.py"""
+import json
+
+cells = []
+
+
+def md(t):
+    cells.append({"cell_type": "markdown", "metadata": {}, "source": t.strip("\n")})
+
+
+def code(t):
+    cells.append({"cell_type": "code", "metadata": {}, "execution_count": None, "outputs": [], "source": t.strip("\n")})
+
+
+md("""
+# 👁️ AnemiaEye: anemia screening from a photo of the eye, no needle needed
+
+**Problem:** Anemia affects hundreds of millions of people, especially young children and women.
+Diagnosis needs a blood test (needle, lab, cost), which is often unavailable in rural clinics.
+
+**Idea:** Doctors check for anemia by pulling down the lower eyelid: a **pale conjunctiva** (inner eyelid) is a classic sign.
+We train AI to make that check objective from a **phone photo**.
+
+| | |
+|---|---|
+| **Dataset** | CP-AnemiC (Ghana): 710 children aged 6–59 months, conjunctiva photos + lab hemoglobin (Hb) values |
+| **Label** | Anemic if **Hb < 11 g/dL** (WHO threshold for children 6–59 months) |
+| **AI task** | Supervised **binary image classification** (+ bonus: Hb **regression**) |
+| **Models compared** | ① Color features + Logistic Regression ② CNN features (MobileNetV2) + Logistic Regression ③ Fine-tuned CNN |
+| **Metrics** | Accuracy, sensitivity, specificity, F1, ROC-AUC, 5-fold cross-validation |
+
+> ⚙️ **Runtime → Change runtime type → T4 GPU**, then run the cells in order.
+""")
+
+code("""
+# 1) Setup
+!pip install -q gradio openpyxl xlrd
+
+import os, re, glob, zipfile, shutil, warnings
+import numpy as np, pandas as pd, matplotlib.pyplot as plt
+from PIL import Image
+import tensorflow as tf
+from tensorflow import keras
+from tensorflow.keras import layers
+from sklearn.model_selection import StratifiedGroupKFold, cross_val_score
+from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.preprocessing import StandardScaler
+from sklearn.pipeline import make_pipeline
+from sklearn.metrics import (accuracy_score, roc_auc_score, f1_score, confusion_matrix,
+                             ConfusionMatrixDisplay, roc_curve, mean_absolute_error)
+from skimage.color import rgb2lab, rgb2hsv
+warnings.filterwarnings("ignore")
+
+# ---------------- CONFIG (change only if the auto-detection below needs help) ----------------
+DATA_DIR = "data"            # where the dataset gets extracted
+HB_THRESHOLD = 11.0          # WHO anemia cut-off for children 6–59 months (g/dL)
+IMAGE_PATH_FILTER = ""       # e.g. "roi" to use only paths containing "roi" (if the zip has original + cropped versions)
+HB_COLUMN = None             # force the hemoglobin column name, e.g. "Hb_level"
+ID_COLUMN = None             # force the image-ID column name, e.g. "IMAGE_ID"
+IMG_SIZE = 224
+EPOCHS_HEAD, EPOCHS_FINE = 15, 15
+WEIGHTS = "imagenet"
+SEED = 42
+# ----------------------------------------------------------------------------------------------
+tf.keras.utils.set_random_seed(SEED)
+print("TensorFlow", tf.__version__, "| GPU:", tf.config.list_physical_devices("GPU"))
+""")
+
+md("""
+## 2) Get the dataset (2 minutes)
+1. Open **https://data.mendeley.com/datasets/m53vz6b7fx** (CP-AnemiC, free, for academic use)
+2. Click **"Download All"**, which gives you a `.zip`
+3. Run the next cell and **upload that zip** when asked (or drag it into the Colab file panel first)
+""")
+
+code("""
+def extract_all(zip_path, dest):
+    with zipfile.ZipFile(zip_path) as z:
+        z.extractall(dest)
+    # extract nested zips too
+    for inner in glob.glob(os.path.join(dest, "**", "*.zip"), recursive=True):
+        try:
+            with zipfile.ZipFile(inner) as z:
+                z.extractall(os.path.splitext(inner)[0])
+            os.remove(inner)
+        except zipfile.BadZipFile:
+            pass
+
+zips = [z for z in glob.glob("*.zip") + glob.glob("/content/*.zip")]
+if not os.path.isdir(DATA_DIR) or not os.listdir(DATA_DIR):
+    if not zips:
+        from google.colab import files
+        zips = list(files.upload().keys())
+    os.makedirs(DATA_DIR, exist_ok=True)
+    for z in zips:
+        extract_all(z, DATA_DIR)
+print("Extracted. Top-level contents:", os.listdir(DATA_DIR))
+""")
+
+md("""
+## 3) Auto-detect images and hemoglobin labels
+The code finds every image and every spreadsheet, finds the **hemoglobin column** and the **image-ID column**,
+and matches each photo to its lab Hb value. It prints what it found, so check the summary.
+""")
+
+code("""
+IMG_EXT = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff")
+TAB_EXT = (".xlsx", ".xls", ".csv")
+
+def norm(s):
+    s = str(s).strip().lower()
+    s = re.sub(r"\\.(jpe?g|png|bmp|tiff?)$", "", s)
+    return re.sub(r"[\\s\\-]+", "_", s)
+
+def digits(s):
+    d = "".join(re.findall(r"\\d+", str(s)))
+    return d.lstrip("0") or ("0" if d else "")
+
+all_files = [p for p in glob.glob(os.path.join(DATA_DIR, "**", "*"), recursive=True) if os.path.isfile(p)]
+images = [p for p in all_files if p.lower().endswith(IMG_EXT) and "__macosx" not in p.lower()]
+if IMAGE_PATH_FILTER:
+    images = [p for p in images if IMAGE_PATH_FILTER.lower() in p.lower()]
+tables_paths = [p for p in all_files if p.lower().endswith(TAB_EXT) and "__macosx" not in p.lower()]
+print(f"Found {len(images)} images and {len(tables_paths)} spreadsheet(s): {[os.path.basename(t) for t in tables_paths]}")
+print("Image folders:", pd.Series([os.path.relpath(os.path.dirname(p), DATA_DIR) for p in images]).value_counts().head(10).to_dict())
+
+def read_tables(path):
+    try:
+        if path.lower().endswith(".csv"):
+            return [pd.read_csv(path)]
+        return list(pd.read_excel(path, sheet_name=None).values())
+    except Exception as e:
+        print("  could not read", path, e); return []
+
+def find_hb_col(df):
+    if HB_COLUMN and HB_COLUMN in df.columns:
+        return HB_COLUMN
+    for c in df.columns:
+        name = str(c).lower().replace(" ", "")
+        if any(k in name for k in ["hb", "hgb", "haemoglobin", "hemoglobin"]):
+            v = pd.to_numeric(df[c], errors="coerce")
+            if v.notna().mean() > 0.5 and v.between(2, 25).mean() > 0.5:
+                return c
+    return None
+
+img_keys = {
+    "stem": [norm(os.path.basename(p)) for p in images],
+    "stem_digits": [digits(os.path.basename(p).rsplit(".", 1)[0]) for p in images],
+    "folder": [norm(os.path.basename(os.path.dirname(p))) for p in images],
+    "folder_digits": [digits(os.path.basename(os.path.dirname(p))) for p in images],
+}
+
+hb_lookup = {}   # (img_key_type, key) -> (hb, row_uid)
+best_info = None
+for tp in tables_paths:
+    for ti, df in enumerate(read_tables(tp)):
+        hb_col = find_hb_col(df)
+        if hb_col is None:
+            continue
+        hb = pd.to_numeric(df[hb_col], errors="coerce")
+        cand_cols = [ID_COLUMN] if ID_COLUMN in df.columns else [c for c in df.columns if c != hb_col]
+        best = (0, None, None, None)
+        for c in cand_cols:
+            for row_fn_name, row_fn in [("norm", norm), ("digits", digits)]:
+                keys = df[c].map(row_fn)
+                dup = keys.duplicated(keep=False)
+                kmap = {k: i for i, k in keys[~dup & hb.notna()].items() if k}
+                for ik, ivals in img_keys.items():
+                    if row_fn_name == "digits" and not ik.endswith("digits"): continue
+                    if row_fn_name == "norm" and ik.endswith("digits"): continue
+                    rate = np.mean([v in kmap for v in ivals]) if ivals else 0
+                    if rate > best[0]:
+                        best = (rate, c, ik, kmap)
+        rate, c, ik, kmap = best
+        if rate > 0:
+            print(f"  {os.path.basename(tp)} (sheet {ti}): Hb column = '{hb_col}', ID column = '{c}', "
+                  f"match via image {ik}: {rate*100:.0f}% of images")
+            for k, i in kmap.items():
+                hb_lookup.setdefault((ik, k), (float(hb[i]), f"{tp}:{ti}:{i}"))
+            if best_info is None or rate > best_info[0]:
+                best_info = (rate, hb_col, c, ik)
+
+rows = []
+for j, p in enumerate(images):
+    hb_val, uid = np.nan, None
+    for ik in img_keys:
+        hit = hb_lookup.get((ik, img_keys[ik][j]))
+        if hit:
+            hb_val, uid = hit; break
+    label = np.nan
+    if not np.isnan(hb_val):
+        label = int(hb_val < HB_THRESHOLD)
+    else:   # fallback: folder names like "Anemic" / "Non-anemic"
+        parts = norm(os.path.relpath(p, DATA_DIR)).replace("/", " ")
+        if re.search(r"non[_ ]?an(a)?emi", parts): label = 0
+        elif re.search(r"an(a)?emi", parts): label = 1
+    rows.append({"path": p, "hb": hb_val, "label": label, "group": uid or norm(os.path.basename(p))})
+
+df = pd.DataFrame(rows).dropna(subset=["label"]).reset_index(drop=True)
+df["label"] = df["label"].astype(int)
+print(f"\\n✅ Usable labelled images: {len(df)} of {len(images)}  |  with Hb value: {df.hb.notna().sum()}")
+print("Class balance:", df.label.map({1: "anemic", 0: "non-anemic"}).value_counts().to_dict())
+print(f"Majority-class baseline accuracy: {max(df.label.mean(), 1-df.label.mean())*100:.1f}%  (our model must beat this)")
+assert len(df) > 50, "Labels not found automatically: set HB_COLUMN / ID_COLUMN in the CONFIG cell (see printout above)."
+""")
+
+code("""
+# Look at the data
+fig, ax = plt.subplots(2, 6, figsize=(14, 5))
+for row, lab in enumerate([1, 0]):
+    sub = df[df.label == lab].sample(min(6, (df.label == lab).sum()), random_state=SEED)
+    for k, (_, r) in enumerate(sub.iterrows()):
+        ax[row, k].imshow(Image.open(r.path).convert("RGB")); ax[row, k].axis("off")
+        hb_txt = f"Hb {r.hb:.1f}" if not np.isnan(r.hb) else ""
+        ax[row, k].set_title(f"{'ANEMIC' if lab else 'normal'} {hb_txt}", color="red" if lab else "green", fontsize=9)
+plt.suptitle("Conjunctiva photos: anemic (top) vs non-anemic (bottom)"); plt.tight_layout()
+plt.savefig("samples.png", dpi=150); plt.show()
+if df.hb.notna().any():
+    plt.figure(figsize=(6, 3)); plt.hist(df.hb.dropna(), bins=30)
+    plt.axvline(HB_THRESHOLD, c="r", ls="--", label=f"WHO threshold {HB_THRESHOLD} g/dL")
+    plt.xlabel("Hemoglobin (g/dL)"); plt.legend(); plt.tight_layout(); plt.savefig("hb_distribution.png", dpi=150); plt.show()
+""")
+
+md("""
+## 4) Train / validation / test split, **by patient**
+If the same child has several photos, all of them go into the same split, so the model is never tested on a child it has already seen.
+""")
+
+code("""
+sgk = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=SEED)
+trval_idx, test_idx = next(sgk.split(df, df.label, df.group))
+trval = df.iloc[trval_idx].reset_index(drop=True); test = df.iloc[test_idx].reset_index(drop=True)
+sgk2 = StratifiedGroupKFold(n_splits=6, shuffle=True, random_state=SEED)
+tr_idx, val_idx = next(sgk2.split(trval, trval.label, trval.group))
+train = trval.iloc[tr_idx].reset_index(drop=True); val = trval.iloc[val_idx].reset_index(drop=True)
+print(f"Train {len(train)} | Val {len(val)} | Test {len(test)}  (test is never used for training or model choice)")
+
+def load(paths):
+    return np.stack([np.asarray(Image.open(p).convert("RGB").resize((IMG_SIZE, IMG_SIZE))) for p in paths]).astype("uint8")
+X_tr, X_val, X_te = load(train.path), load(val.path), load(test.path)
+y_tr, y_val, y_te = train.label.values, val.label.values, test.label.values
+""")
+
+md("""
+## 5) Model ①: color features + Logistic Regression (the medical baseline)
+This is what a doctor's eye does: measure **how red vs. pale** the conjunctiva is. Features are color statistics in RGB, HSV and
+CIE-Lab space, plus the **erythema index** (a redness score used in published anemia research).
+""")
+
+code("""
+def color_features(imgs):
+    feats = []
+    for im in imgs:
+        x = im.astype("float32") / 255.0
+        lab, hsv = rgb2lab(x), rgb2hsv(x)
+        r, g = x[..., 0] + 1e-3, x[..., 1] + 1e-3
+        ei = np.log(r) - np.log(g)                       # erythema (redness) index
+        f = []
+        for arr in (x, hsv, lab):
+            f += list(arr.reshape(-1, 3).mean(0)) + list(arr.reshape(-1, 3).std(0))
+        f += [ei.mean(), ei.std(), np.percentile(ei, 75), (lab[..., 1] > 20).mean()]
+        feats.append(f)
+    return np.array(feats)
+
+F_tr, F_val, F_te = color_features(X_tr), color_features(X_val), color_features(X_te)
+model_color = make_pipeline(StandardScaler(), LogisticRegression(max_iter=2000, C=1.0, class_weight="balanced"))
+model_color.fit(F_tr, y_tr)
+print(f"① Color + LR, validation accuracy: {accuracy_score(y_val, model_color.predict(F_val))*100:.1f}%")
+""")
+
+md("""
+## 6) Model ②: deep features (MobileNetV2) + Logistic Regression
+A CNN pre-trained on 1.4M images turns each photo into 1,280 numbers that describe texture, blood vessels and color.
+A simple classifier on top works well with **small datasets** like ours (~700 images).
+**Bonus:** the same features also **estimate the hemoglobin value** (regression).
+""")
+
+code("""
+inp = keras.Input((IMG_SIZE, IMG_SIZE, 3))
+x = layers.Rescaling(1 / 127.5, offset=-1)(inp)
+cnn = keras.applications.MobileNetV2(include_top=False, weights=WEIGHTS, input_tensor=x, pooling="avg")
+embedder = keras.Model(inp, cnn.output)
+embed = lambda X: embedder.predict(X.astype("float32"), batch_size=32, verbose=0)
+E_tr, E_val, E_te = embed(X_tr), embed(X_val), embed(X_te)
+
+model_deep = make_pipeline(StandardScaler(), LogisticRegression(max_iter=5000, C=0.05, class_weight="balanced"))
+model_deep.fit(E_tr, y_tr)
+print(f"② CNN features + LR, validation accuracy: {accuracy_score(y_val, model_deep.predict(E_val))*100:.1f}%")
+
+hb_model = None
+if train.hb.notna().sum() > 30:
+    m = train.hb.notna().values
+    hb_model = make_pipeline(StandardScaler(), Ridge(alpha=300.0)).fit(np.hstack([E_tr, F_tr])[m], train.hb.values[m])
+    mt = test.hb.notna().values
+    hb_pred = hb_model.predict(np.hstack([E_te, F_te])[mt])
+    print(f"Bonus, Hb regression on test: mean absolute error = {mean_absolute_error(test.hb.values[mt], hb_pred):.2f} g/dL")
+""")
+
+md("""
+## 7) Model ③: fine-tuned CNN with data augmentation
+Augmentation: flips, small rotations and zoom, and slight brightness changes.
+⚠️ **No hue or saturation changes:** the color *is* the medical signal, and changing it would destroy the information we need.
+""")
+
+code("""
+augment = keras.Sequential([layers.RandomFlip("horizontal"), layers.RandomRotation(0.08),
+                            layers.RandomZoom(0.1), layers.RandomBrightness(0.1, value_range=(0, 255))])
+inp = keras.Input((IMG_SIZE, IMG_SIZE, 3))
+x = augment(inp)
+x = layers.Rescaling(1 / 127.5, offset=-1)(x)
+base = keras.applications.MobileNetV2(include_top=False, weights=WEIGHTS, input_tensor=x)
+base.trainable = False
+h = layers.GlobalAveragePooling2D()(base.output)
+h = layers.Dropout(0.4)(h)
+out = layers.Dense(1, activation="sigmoid")(h)
+model_cnn = keras.Model(inp, out)
+
+cw = {0: len(y_tr) / (2 * (y_tr == 0).sum()), 1: len(y_tr) / (2 * (y_tr == 1).sum())}
+stop = keras.callbacks.EarlyStopping(monitor="val_auc", mode="max", patience=4, restore_best_weights=True)
+model_cnn.compile(keras.optimizers.Adam(1e-3), "binary_crossentropy", metrics=["accuracy", keras.metrics.AUC(name="auc")])
+h1 = model_cnn.fit(X_tr.astype("float32"), y_tr, validation_data=(X_val.astype("float32"), y_val),
+                   epochs=EPOCHS_HEAD, batch_size=32, class_weight=cw, callbacks=[stop], verbose=2)
+
+base.trainable = True
+for l in base.layers[:-30]: l.trainable = False
+for l in base.layers:
+    if isinstance(l, layers.BatchNormalization): l.trainable = False
+model_cnn.compile(keras.optimizers.Adam(1e-5), "binary_crossentropy", metrics=["accuracy", keras.metrics.AUC(name="auc")])
+h2 = model_cnn.fit(X_tr.astype("float32"), y_tr, validation_data=(X_val.astype("float32"), y_val),
+                   epochs=EPOCHS_FINE, batch_size=32, class_weight=cw, callbacks=[stop], verbose=2)
+cnn_prob = lambda X: model_cnn.predict(X.astype("float32"), verbose=0).ravel()
+print(f"③ Fine-tuned CNN, validation accuracy: {accuracy_score(y_val, cnn_prob(X_val) >= 0.5)*100:.1f}%")
+""")
+
+md("""
+## 8) Final results on the unseen **test set** (these go in the presentation)
+""")
+
+code("""
+probs_test = {"① Color + LogReg": model_color.predict_proba(F_te)[:, 1],
+              "② CNN features + LogReg": model_deep.predict_proba(E_te)[:, 1],
+              "③ Fine-tuned CNN": cnn_prob(X_te)}
+probs_val = {"① Color + LogReg": model_color.predict_proba(F_val)[:, 1],
+             "② CNN features + LogReg": model_deep.predict_proba(E_val)[:, 1],
+             "③ Fine-tuned CNN": cnn_prob(X_val)}
+
+def metrics(y, p):
+    yp = (p >= 0.5).astype(int); tn, fp, fn, tp = confusion_matrix(y, yp, labels=[0, 1]).ravel()
+    return {"Accuracy": accuracy_score(y, yp), "Sensitivity (anemic caught)": tp / max(tp + fn, 1),
+            "Specificity": tn / max(tn + fp, 1), "F1": f1_score(y, yp), "ROC-AUC": roc_auc_score(y, p)}
+
+results = pd.DataFrame({k: metrics(y_te, v) for k, v in probs_test.items()}).T
+results["Val accuracy"] = [accuracy_score(y_val, v >= 0.5) for v in probs_val.values()]
+BEST = results["Val accuracy"].idxmax()          # chosen on VALIDATION, reported on TEST (no cheating)
+display((results * 100).round(1).style.highlight_max(axis=0, color="#c6efce"))
+print(f"\\n🏆 Selected model (best on validation): {BEST}")
+print(f"✅ TEST ACCURACY: {results.loc[BEST, 'Accuracy']*100:.1f}%  |  ROC-AUC: {results.loc[BEST, 'ROC-AUC']:.3f}  "
+      f"|  baseline (always guess majority): {max(y_te.mean(), 1-y_te.mean())*100:.1f}%")
+
+# Robustness: 5-fold cross-validation (grouped by patient) on train+val for models ① and ②
+F_all, E_all = np.vstack([F_tr, F_val]), np.vstack([E_tr, E_val]); y_all = np.concatenate([y_tr, y_val])
+g_all = pd.concat([train.group, val.group]).values
+cv = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=SEED)
+for name, mdl, X in [("① Color + LogReg", model_color, F_all), ("② CNN features + LogReg", model_deep, E_all)]:
+    s = cross_val_score(mdl, X, y_all, cv=cv, groups=g_all, scoring="accuracy")
+    print(f"5-fold CV {name}: {s.mean()*100:.1f}% ± {s.std()*100:.1f}%")
+
+fig, ax = plt.subplots(1, 3, figsize=(17, 4.5))
+(results[["Accuracy", "Sensitivity (anemic caught)", "Specificity", "ROC-AUC"]] * 100).plot.bar(ax=ax[0], rot=0)
+ax[0].set_ylim(0, 100); ax[0].set_title("Model comparison (test set, %)"); ax[0].legend(fontsize=7, loc="lower right")
+ConfusionMatrixDisplay(confusion_matrix(y_te, probs_test[BEST] >= 0.5), display_labels=["normal", "anemic"]).plot(
+    ax=ax[1], cmap="Reds", colorbar=False)
+ax[1].set_title(f"{BEST}: confusion matrix")
+for k, v in probs_test.items():
+    fpr, tpr, _ = roc_curve(y_te, v); ax[2].plot(fpr, tpr, label=f"{k} (AUC {roc_auc_score(y_te, v):.2f})")
+ax[2].plot([0, 1], [0, 1], "--", c="gray"); ax[2].set_xlabel("False positive rate"); ax[2].set_ylabel("Sensitivity")
+ax[2].set_title("ROC curves"); ax[2].legend(fontsize=8)
+plt.tight_layout(); plt.savefig("evaluation.png", dpi=150); plt.show()
+""")
+
+md("""
+## 9) Explainability: where does the CNN look? (Grad-CAM)
+For a trustworthy model, the heatmap should focus on the **conjunctiva tissue**, not the eyelashes or background.
+""")
+
+code("""
+last_conv = [l.name for l in model_cnn.layers if l.name == "out_relu"][0]
+grad_model = keras.Model(model_cnn.inputs, [model_cnn.get_layer(last_conv).output, model_cnn.output])
+
+def gradcam(img_uint8):
+    x = tf.convert_to_tensor(img_uint8[None].astype("float32"))
+    with tf.GradientTape() as tape:
+        conv, pred = grad_model(x, training=False); score = pred[:, 0]
+    w = tf.reduce_mean(tape.gradient(score, conv), axis=(1, 2))
+    cam = tf.nn.relu(tf.reduce_sum(conv[0] * w[0], -1)); cam = cam / (tf.reduce_max(cam) + 1e-8)
+    return tf.image.resize(cam[..., None], (IMG_SIZE, IMG_SIZE))[..., 0].numpy()
+
+def overlay(img_uint8, cam):
+    return np.clip(0.6 * img_uint8 / 255.0 + 0.4 * plt.cm.jet(cam)[..., :3], 0, 1)
+
+plt.figure(figsize=(14, 5))
+for i in range(min(6, len(X_te))):
+    plt.subplot(2, 6, i + 1); plt.imshow(X_te[i]); plt.axis("off")
+    plt.title(f"{'anemic' if y_te[i] else 'normal'}" + (f" Hb {test.hb[i]:.1f}" if not np.isnan(test.hb[i]) else ""), fontsize=8)
+    plt.subplot(2, 6, i + 7); plt.imshow(overlay(X_te[i], gradcam(X_te[i]))); plt.axis("off")
+plt.tight_layout(); plt.savefig("gradcam.png", dpi=150); plt.show()
+""")
+
+code("""
+# 10) Save models + demo examples
+import joblib
+os.makedirs("examples", exist_ok=True)
+model_cnn.save("anemiaeye_cnn.keras"); joblib.dump({"color": model_color, "deep": model_deep, "hb": hb_model}, "anemiaeye_sklearn.joblib")
+for i in range(min(6, len(test))):
+    tag = "anemic" if y_te[i] else "normal"
+    Image.fromarray(X_te[i]).save(f"examples/{tag}_{i}.png")
+print("Saved models, slide images (samples.png, hb_distribution.png, evaluation.png, gradcam.png) and examples/")
+""")
+
+md("""
+## 11) The app: screening from a photo
+Upload (or take with the webcam) a photo **cropped to the inner lower eyelid**. You get the anemia risk, an **estimated hemoglobin value**, and advice.
+`share=True` creates a public link for phones and judges.
+""")
+
+code("""
+import gradio as gr
+
+def predict_prob(img_uint8):
+    X = img_uint8[None]
+    if BEST.startswith("①"): return float(model_color.predict_proba(color_features(X))[0, 1])
+    if BEST.startswith("②"): return float(model_deep.predict_proba(embed(X))[0, 1])
+    return float(cnn_prob(X)[0])
+
+def screen(image):
+    if image is None:
+        return None, None, "Please upload a photo of the inner lower eyelid."
+    img = np.asarray(Image.fromarray(image[..., :3]).resize((IMG_SIZE, IMG_SIZE))).astype("uint8")
+    p = predict_prob(img)
+    txt = ""
+    if hb_model is not None:
+        hb_est = float(hb_model.predict(np.hstack([embed(img[None]), color_features(img[None])]))[0])
+        txt = f"**Estimated hemoglobin:** ~{hb_est:.1f} g/dL (WHO anemia threshold: {HB_THRESHOLD} g/dL)\\n\\n"
+    if p >= 0.5:
+        txt = (f"### 🔴 Likely ANEMIC ({p*100:.0f}%)\\n" + txt +
+               "➡️ Refer for a blood hemoglobin test and nutritional / iron assessment.\\n\\n"
+               f"**النتيجة: احتمال فقر الدم ({p*100:.0f}%)**، يُنصح بإجراء تحليل الهيموغلوبين")
+    else:
+        txt = (f"### 🟢 Likely NOT anemic ({(1-p)*100:.0f}%)\\n" + txt +
+               "Re-check if symptoms (tiredness, paleness, dizziness) appear.\\n\\n"
+               f"**النتيجة: على الأرجح لا يوجد فقر دم ({(1-p)*100:.0f}%)**")
+    txt += "\\n\\n_⚠️ Screening aid only, not a medical diagnosis._"
+    heat = overlay(img, gradcam(img))
+    return {"Anemic / فقر دم": p, "Normal / طبيعي": 1 - p}, heat, txt
+
+demo = gr.Interface(
+    fn=screen,
+    inputs=gr.Image(type="numpy", sources=["upload", "webcam"], label="Inner lower eyelid photo / صورة باطن الجفن السفلي"),
+    outputs=[gr.Label(num_top_classes=2, label="Result / النتيجة"), gr.Image(label="Where the AI looked (Grad-CAM)"), gr.Markdown()],
+    examples=sorted(glob.glob("examples/*.png")),
+    title="👁️ AnemiaEye: needle-free anemia screening",
+    description=(f"Pull down the lower eyelid, take a photo, and crop it to the pink inner eyelid. "
+                 f"Model: {BEST} | Test accuracy **{results.loc[BEST, 'Accuracy']*100:.1f}%** | "
+                 f"ROC-AUC **{results.loc[BEST, 'ROC-AUC']:.2f}** | Trained on CP-AnemiC (Ghana, children 6–59 months)"),
+)
+demo.launch(share=True)
+""")
+
+nb = {"cells": cells, "metadata": {"accelerator": "GPU", "colab": {"provenance": [], "gpuType": "T4"},
+                                   "kernelspec": {"display_name": "Python 3", "name": "python3"},
+                                   "language_info": {"name": "python"}}, "nbformat": 4, "nbformat_minor": 0}
+for c in nb["cells"]:
+    lines = c["source"].split("\n")
+    c["source"] = [l + "\n" for l in lines[:-1]] + [lines[-1]]
+with open("AnemiaEye.ipynb", "w", encoding="utf-8") as f:
+    json.dump(nb, f, indent=1, ensure_ascii=False)
+print("Wrote AnemiaEye.ipynb with", len(cells), "cells")
