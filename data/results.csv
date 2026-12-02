@@ -1,0 +1,4 @@
+model,test_accuracy,sensitivity,specificity,f1,roc_auc,validation_accuracy,cv5_accuracy_mean,cv5_accuracy_std
+colour_features_logreg,0.679,0.786,0.571,0.710,0.770,0.789,0.787,0.079
+mobilenetv2_features_logreg,0.786,0.857,0.714,0.800,0.755,0.632,0.701,0.073
+finetuned_mobilenetv2,0.607,0.357,0.857,0.476,0.684,0.842,,

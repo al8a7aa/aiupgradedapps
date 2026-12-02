@@ -53,6 +53,25 @@ For a screening tool, missing sick people is the worst error, so the app uses th
 (colour features), and we select models by cross-validation from now on. Grad-CAM also showed the CNN attending to leftover white
 backgrounds in some crops, a shortcut we will remove before retraining.
 
+### Training charts
+<p align="center"><img src="assets/results/evaluation.png" width="100%" alt="Model comparison, confusion matrix and ROC curves"></p>
+<p align="center"><img src="assets/results/samples.png" width="100%" alt="Anemic and non-anemic eyelid crops with lab hemoglobin"></p>
+<p align="center"><img src="assets/results/hb-distribution.png" width="49%" alt="Hemoglobin distribution with WHO thresholds"> <img src="assets/results/results-table.png" width="49%" alt="Results table"></p>
+<p align="center"><img src="assets/results/gradcam.png" width="100%" alt="Grad-CAM heatmaps of the fine-tuned CNN"></p>
+
+## Testing on real phone photos
+The auto-crop turns an ordinary phone photo into the same kind of image the model learned from.
+It was tuned on these photos: a close-up, and two wide shots with skin and fingers in the frame.
+
+| Close-up: crop outline | Close-up: crop | Wide shots: crop outlines |
+|---|---|---|
+| <img src="assets/autocrop/closeup-outline.png" width="260"> | <img src="assets/autocrop/closeup-crop.png" width="260"> | <img src="assets/autocrop/wide-shots-outlines.png" width="260"> |
+
+<p align="center"><img src="assets/autocrop/all-three-crops.png" width="80%" alt="Eyelid crops from the three test photos"></p>
+
+Original test photos: `assets/test-photos/`. The target shape we asked for: `assets/test-photos/crop-target-annotated.png`.
+Dataset crop examples: `assets/dataset-examples/`.
+
 ## Run it (Google Colab)
 1. Open `AEye.ipynb` in [Google Colab](https://colab.research.google.com) and choose **Runtime → Change runtime type → T4 GPU**.
 2. In the CONFIG cell, set `DATA_SOURCE = "upload"` (or `"kaggle"` to download automatically) and `HB_THRESHOLD = None`.
@@ -72,7 +91,10 @@ backgrounds in some crops, a shortcut we will remove before retraining.
 | `app/app_template.py`, `app/ui_section.py` | The web app (Gradio) and its interface |
 | `app/app.py` | The generated web app, as packaged by step 13 |
 | `app/AEye_UI_update_cell.py` | Swaps the newest interface into a running Colab session |
-| `assets/` | Logo and screenshots |
+| `data/` | How to get the dataset, how labels are made, `results.csv` with every model's metrics |
+| `assets/results/` | Charts from the training run |
+| `assets/test-photos/`, `assets/autocrop/` | Real phone photos used to test the auto-crop, and its output |
+| `assets/logo/`, `assets/*.png` | Logo and app screenshots |
 
 ## Limitations
 - Trained on 145 readable photos from two countries. Results need validation on local patients and phones.
