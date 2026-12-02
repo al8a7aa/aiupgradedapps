@@ -37,14 +37,21 @@ It is a **screening aid**: it decides who needs a blood test. It does not replac
 | **Augmentation** | Flips, small rotations, zoom and brightness only: colour is never changed, because colour is the medical signal |
 
 ### Results
-| Metric | Value |
-|---|---|
-| Test accuracy | [__]% (majority-class baseline [__]%) |
-| Sensitivity (anemic cases detected) | [__]% |
-| Specificity (healthy cases cleared) | [__]% |
-| ROC-AUC | [__] |
-| 5-fold cross-validation accuracy | [__]% ± [__] |
-| Hemoglobin estimate, mean absolute error | [__] g/dL |
+From our training run (`AEye_training_run.ipynb`): 216 eyelid crops, 200 matched to a lab result (89 anemic, 111 not anemic),
+145 readable images after skipping 55 unreadable files. Split by patient: 98 train, 19 validation, 28 test.
+
+| Model | Test accuracy | Sensitivity | Specificity | ROC-AUC | 5-fold CV accuracy |
+|---|---|---|---|---|---|
+| **Colour features + logistic regression** (used in the app) | 67.9% | 78.6% | 57.1% | 0.77 | **78.7% ± 7.9** |
+| MobileNetV2 features + logistic regression | 78.6% | 85.7% | 71.4% | 0.76 | 70.1% ± 7.3 |
+| Fine-tuned MobileNetV2 | 60.7% | 35.7% | 85.7% | 0.68 | – |
+
+Majority-class baseline: 55.5%. Hemoglobin estimate: mean absolute error 1.88 g/dL.
+
+**What we learned:** a 19-photo validation set picked the fine-tuned CNN, which then detected only 36% of anemic cases on unseen photos.
+For a screening tool, missing sick people is the worst error, so the app uses the model with the best cross-validated accuracy
+(colour features), and we select models by cross-validation from now on. Grad-CAM also showed the CNN attending to leftover white
+backgrounds in some crops, a shortcut we will remove before retraining.
 
 ## Run it (Google Colab)
 1. Open `AEye.ipynb` in [Google Colab](https://colab.research.google.com) and choose **Runtime → Change runtime type → T4 GPU**.
@@ -60,6 +67,7 @@ It is a **screening aid**: it decides who needs a blood test. It does not replac
 | Path | What it is |
 |---|---|
 | `AEye.ipynb` | The full pipeline: data loading, labels, training, evaluation, auto-crop, web app |
+| `AEye_training_run.ipynb` | Our actual training run, with all outputs and charts |
 | `build_aeye_notebook.py` | Generates `AEye.ipynb`; the app's preprocessing is copied from the notebook so both always match |
 | `app/app_template.py`, `app/ui_section.py` | The web app (Gradio) and its interface |
 | `app/app.py` | The generated web app, as packaged by step 13 |
@@ -67,7 +75,8 @@ It is a **screening aid**: it decides who needs a blood test. It does not replac
 | `assets/` | Logo and screenshots |
 
 ## Limitations
-- Trained on a limited population from two countries. Results need validation on local patients and phones.
+- Trained on 145 readable photos from two countries. Results need validation on local patients and phones.
+- Some crops kept a white background; the next training run will mask it so the model can only use eyelid tissue.
 - Lighting and phone cameras change colours: use daylight and no flash.
 - AEye is a screening aid, not a medical diagnosis. Always confirm a result with a blood test.
 
