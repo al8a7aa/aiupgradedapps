@@ -545,7 +545,7 @@ md("""
 The training images are **tight crops of the pink inner eyelid** on a plain background. A live phone photo shows the whole eye and face,
 so before predicting we turn it into the same kind of crop:
 1. **MediaPipe Face Landmarker** finds the face and the **lower eyelid**, and we crop the area just below it (where the pink tissue shows when the lid is pulled down).
-2. **Color segmentation** keeps only the reddest connected region (Otsu threshold on the Lab redness channel, then on hue and lightness to drop orange skin, shadows and eyelashes) and blacks out the rest. The outline is smoothed and light reflections are filled in, so the crop looks like the hand-made dataset crops.
+2. **Color segmentation** keeps only the reddest connected region (Otsu threshold on the Lab redness channel, then on hue and lightness to drop orange skin, shadows and eyelashes) and blacks out the rest. Then only the **outer crescent** (the inner surface of the lid, not the fold toward the eyeball) is kept, the outline is smoothed and light reflections are filled in, so the crop looks like the hand-made dataset crops.
 3. **Fallbacks:** no face found (close-up of the eye) → segment the whole photo; segmentation unsure → use the crop as it is.
 Images that are already cropped (flat or transparent background, like the dataset) are left untouched.
 """)
@@ -601,6 +601,31 @@ def lower_lid_box(rgb):
             best = (ew, box)                                  # the bigger (closer) eye
     return best[1]
 
+def palpebral_band(m, keep_from=0.05, keep_to=0.55):
+    \"\"\"Keep only the outer crescent of the eyelid band (the inner surface of the lid, like the dataset crops),
+    dropping the part that folds back toward the eyeball. Works for tilted photos: the band's main direction is
+    found with PCA, and the outer (lid-rim) side is the side the curve bulges toward.\"\"\"
+    ys, xs = np.nonzero(m)
+    if len(ys) < 200:
+        return m
+    pts = np.stack([xs, ys], 1).astype("float64"); c = pts.mean(0)
+    _, _, vt = np.linalg.svd(pts - c, full_matrices=False)
+    u, v = (pts - c) @ vt[0], (pts - c) @ vt[1]              # u = along the band, v = across it
+    nb = max(10, int((u.max() - u.min()) / 4))
+    b = np.clip(((u - u.min()) / (u.max() - u.min() + 1e-9) * nb).astype(int), 0, nb - 1)
+    vmin = ndimage.median_filter(np.array([v[b == i].min() if (b == i).any() else np.nan for i in range(nb)]), 5, mode="nearest")
+    vmax = ndimage.median_filter(np.array([v[b == i].max() if (b == i).any() else np.nan for i in range(nb)]), 5, mode="nearest")
+    mid = (vmin + vmax) / 2; q = max(1, nb // 5)
+    bulge = np.nanmean(mid[2 * q:3 * q]) - np.nanmean(np.r_[mid[:q], mid[-q:]])   # >0: band bulges toward +v
+    t = vmax[b] - vmin[b]
+    if bulge >= 0:
+        keep = (v <= vmax[b] - keep_from * t) & (v >= vmax[b] - keep_to * t)
+    else:
+        keep = (v >= vmin[b] + keep_from * t) & (v <= vmin[b] + keep_to * t)
+    out = np.zeros_like(m); out[ys[keep], xs[keep]] = True
+    return out if out.sum() > 0.15 * m.sum() else m
+
+
 def segment_conjunctiva(rgb):
     x = rgb.astype("float32") / 255.0
     lab = rgb2lab(x); L, a = lab[..., 0], lab[..., 1]
@@ -639,6 +664,10 @@ def segment_conjunctiva(rgb):
         sm = ndimage.binary_erosion(lbl == (np.argmax(ndimage.sum(sm, lbl, range(1, n + 1))) + 1), iterations=2)
     if sm.sum() < 0.5 * m.sum():
         sm = m                                                  # smoothing went wrong: keep the raw mask
+    band = palpebral_band(sm)                                   # keep the lid's inner surface only
+    if band is not sm:
+        band = ndimage.gaussian_filter(band.astype(float), sigma=max(2.0, min(m.shape) / 80)) > 0.5
+        sm = band & sm if (band & sm).sum() > 200 else sm
     glare = sm & (L > 82) & (np.hypot(a, lab[..., 2]) < 32)     # shiny white reflections on wet tissue
     glare = ndimage.binary_dilation(glare, iterations=2) & sm
     out = rgb.astype("float32")
@@ -737,7 +766,7 @@ demo.launch(share=True)
 # Step 13: build the web app (app.py) from app/app_template.py + the notebook's OWN functions,
 # so the web app runs exactly the same preprocessing/prediction code as the notebook.
 import ast, os as _os
-_CORE_NAMES = ["LOWER_LID", "prepare", "color_features", "is_segmented", "lower_lid_box", "segment_conjunctiva",
+_CORE_NAMES = ["LOWER_LID", "prepare", "color_features", "is_segmented", "lower_lid_box", "palpebral_band", "segment_conjunctiva",
                "auto_crop", "gradcam", "overlay", "predict_prob"]
 _found = {}
 for _c in cells:
