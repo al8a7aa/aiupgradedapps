@@ -268,12 +268,38 @@ assert len(df) > 50, "Labels not found automatically: set HB_COLUMN / ID_COLUMN 
 """)
 
 code("""
-# Look at the data
+def prepare(img):
+    \"\"\"Standardize one photo: background -> pure black, crop to the tissue, pad to a square (no stretching), resize.
+    Works for segmented crops on a flat/transparent background AND for normal photos (then nothing is masked).\"\"\"
+    img = img if isinstance(img, Image.Image) else Image.fromarray(np.asarray(img).astype("uint8"))
+    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+        rgba = np.asarray(img.convert("RGBA")).astype("float32")
+        x = rgba[..., :3] * (rgba[..., 3:4] / 255.0)
+        mask = rgba[..., 3] > 10
+    else:
+        x = np.asarray(img.convert("RGB")).astype("float32")
+        k = max(2, min(x.shape[:2]) // 20)
+        corners = np.concatenate([c.reshape(-1, 3) for c in (x[:k, :k], x[:k, -k:], x[-k:, :k], x[-k:, -k:])])
+        if corners.std(0).max() < 12:                          # flat background => segmented image
+            mask = np.abs(x - np.median(corners, 0)).max(-1) > 25
+        else:
+            mask = np.ones(x.shape[:2], bool)
+    if mask.mean() < 0.01:
+        mask = np.ones(x.shape[:2], bool)
+    x[~mask] = 0
+    ys, xs = np.where(mask)
+    x = x[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+    h, w = x.shape[:2]; side = max(h, w)
+    canvas = np.zeros((side, side, 3), "float32")
+    canvas[(side - h) // 2:(side - h) // 2 + h, (side - w) // 2:(side - w) // 2 + w] = x
+    return np.asarray(Image.fromarray(canvas.clip(0, 255).astype("uint8")).resize((IMG_SIZE, IMG_SIZE), Image.BILINEAR))
+
+# Look at the data (after standardization)
 fig, ax = plt.subplots(2, 6, figsize=(14, 5))
 for row, lab in enumerate([1, 0]):
     sub = df[df.label == lab].sample(min(6, (df.label == lab).sum()), random_state=SEED)
     for k, (_, r) in enumerate(sub.iterrows()):
-        ax[row, k].imshow(Image.open(r.path).convert("RGB")); ax[row, k].axis("off")
+        ax[row, k].imshow(prepare(Image.open(r.path))); ax[row, k].axis("off")
         hb_txt = f"Hb {r.hb:.1f}" if not np.isnan(r.hb) else ""
         ax[row, k].set_title(f"{'ANEMIC' if lab else 'normal'} {hb_txt}", color="red" if lab else "green", fontsize=9)
 plt.suptitle("Conjunctiva photos: anemic (top) vs non-anemic (bottom)"); plt.tight_layout()
@@ -308,7 +334,7 @@ assert not set(train.group) & set(test.group), "leak: same photo in train and te
 print(f"Train {len(train)} | Val {len(val)} | Test {len(test)}  (test is never used for training or model choice)")
 
 def load(paths):
-    return np.stack([np.asarray(Image.open(p).convert("RGB").resize((IMG_SIZE, IMG_SIZE))) for p in paths]).astype("uint8")
+    return np.stack([prepare(Image.open(p)) for p in paths]).astype("uint8")
 X_tr, X_val, X_te = load(train.path), load(val.path), load(test.path)
 y_tr, y_val, y_te = train.label.values, val.label.values, test.label.values
 """)
@@ -317,6 +343,7 @@ md("""
 ## 5) Model ①: color features + Logistic Regression (the medical baseline)
 This is what a doctor's eye does: measure **how red vs. pale** the conjunctiva is. Features are color statistics in RGB, HSV and
 CIE-Lab space, plus the **erythema index** (a redness score used in published anemia research).
+Colors are measured **only on tissue pixels**; the black background is ignored, so crop size does not matter.
 """)
 
 code("""
@@ -324,6 +351,9 @@ def color_features(imgs):
     feats = []
     for im in imgs:
         x = im.astype("float32") / 255.0
+        tissue = x.max(-1) > 0.03                       # ignore the black background
+        if tissue.sum() < 50: tissue = np.ones(x.shape[:2], bool)
+        x = x[tissue][:, None, :]                       # (N, 1, 3) tissue pixels only
         lab, hsv = rgb2lab(x), rgb2hsv(x)
         r, g = x[..., 0] + 1e-3, x[..., 1] + 1e-3
         ei = np.log(r) - np.log(g)                       # erythema (redness) index
@@ -492,7 +522,8 @@ print("Saved models, slide images (samples.png, hb_distribution.png, evaluation.
 
 md("""
 ## 11) The app: screening from a photo
-Upload (or take with the webcam) a photo **cropped to the inner lower eyelid**. You get the anemia risk, an **estimated hemoglobin value**, and advice.
+Upload (or take with the webcam) a photo **cropped tightly to the inner lower eyelid**. Best results: a crop of only the pink tissue
+on a plain dark background, like the training images. The app standardizes the image the same way as in training. You get the anemia risk, an **estimated hemoglobin value**, and advice.
 `share=True` creates a public link for phones and judges.
 """)
 
@@ -508,7 +539,7 @@ def predict_prob(img_uint8):
 def screen(image):
     if image is None:
         return None, None, "Please upload a photo of the inner lower eyelid."
-    img = np.asarray(Image.fromarray(image[..., :3]).resize((IMG_SIZE, IMG_SIZE))).astype("uint8")
+    img = prepare(image).astype("uint8")
     p = predict_prob(img)
     txt = ""
     if hb_model is not None:
