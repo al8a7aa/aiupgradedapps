@@ -144,6 +144,27 @@ def lower_lid_box(rgb):
     return best[1]
 
 
+def find_iris(rgb):
+    """Find the iris (darkest large round blob) in a photo where MediaPipe sees no face (partial face / close-up).
+    Returns (cx, cy, r) in pixels, or None."""
+    h, w = rgb.shape[:2]; s = 400 / max(h, w)
+    small = np.asarray(Image.fromarray(rgb).resize((max(1, int(w * s)), max(1, int(h * s)))))
+    L = rgb2lab(small / 255.0)[..., 0]
+    dark = ndimage.binary_opening(L < np.percentile(L, 8), structure=np.ones((7, 7)))   # opening removes thin lashes/brows
+    lbl, n = ndimage.label(dark); best = None
+    for i in range(1, n + 1):
+        ys, xs = np.nonzero(lbl == i)
+        if len(ys) < 150:
+            continue
+        bh, bw = np.ptp(ys) + 1, np.ptp(xs) + 1
+        score = len(ys) * (len(ys) / (bh * bw)) * (min(bh, bw) / max(bh, bw))   # big, filled and round
+        if best is None or score > best[0]:
+            best = (score, xs.mean() / s, ys.mean() / s, max(bh, bw) / 2 / s)
+    if best is None or not 0.03 * min(h, w) < best[3] < 0.45 * min(h, w):
+        return None
+    return best[1:]
+
+
 def palpebral_band(m, keep_from=0.05, keep_to=0.55):
     """Keep only the outer crescent of the eyelid band (the inner surface of the lid, like the dataset crops),
     dropping the part that folds back toward the eyeball. Works for tilted photos: the band's main direction is
@@ -176,6 +197,9 @@ def segment_conjunctiva(rgb):
     if valid.sum() < 200:
         return None
     m = valid & (a > threshold_otsu(a[valid]))               # the redder part of the region
+    # Skin and fingers are more yellow than the eyelid: b*/a* > 1.1 for skin vs ~0.55-0.75 for conjunctiva.
+    # Cut at 1.0 so paler (anemic) tissue is still kept.
+    m &= lab[..., 2] < 1.0 * a
     # Second pass on hue: skin/eyelid edge is orange-yellow (hue ~60-75°), conjunctiva is pink-red (~25-40°).
     # Only split when the region really contains two colour groups (gap > 15°), so a clean crop is never cut in half.
     hue = np.degrees(np.arctan2(lab[..., 2], a))
@@ -195,7 +219,8 @@ def segment_conjunctiva(rgb):
     lbl, n = ndimage.label(m)
     if n == 0:
         return None
-    m = lbl == (np.argmax(ndimage.sum(m, lbl, range(1, n + 1))) + 1)   # largest connected region
+    sizes, reds = ndimage.sum(m, lbl, range(1, n + 1)), ndimage.mean(a, lbl, range(1, n + 1))
+    m = lbl == (np.argmax(reds * np.sqrt(sizes)) + 1)        # the reddest sizeable region (not just the biggest)
     if not 0.02 < m.mean() < 0.85:
         return None
     # Make it look like the hand-made dataset crops: smooth outline, no light reflections, softer detail
@@ -237,7 +262,13 @@ def auto_crop(image):
     if box:
         x0, y0, x1, y1 = box; rgb = rgb[y0:y1, x0:x1]; notes.append("face found → cropped below the lower eyelid")
     else:
-        notes.append("no face found (close-up?) → using the whole photo")
+        iris = find_iris(rgb)
+        if iris:
+            cx, cy, r = iris; h, w = rgb.shape[:2]
+            rgb = rgb[int(max(0, cy + 0.1 * r)):int(min(h, cy + 3 * r)), int(max(0, cx - 3 * r)):int(min(w, cx + 3 * r))]
+            notes.append("no full face → found the iris, searching just below it")
+        else:
+            notes.append("no face or iris found → using the whole photo")
     seg = segment_conjunctiva(rgb)
     if seg is None:
         notes.append("could not isolate the pink tissue → using the crop as it is"); seg = rgb
