@@ -151,6 +151,20 @@ def segment_conjunctiva(rgb):
     if valid.sum() < 200:
         return None
     m = valid & (a > threshold_otsu(a[valid]))               # the redder part of the region
+    # Second pass on hue: skin/eyelid edge is orange-yellow (hue ~60-75°), conjunctiva is pink-red (~25-40°).
+    # Only split when the region really contains two colour groups (gap > 15°), so a clean crop is never cut in half.
+    hue = np.degrees(np.arctan2(lab[..., 2], a))
+    if m.sum() > 200:
+        t = threshold_otsu(hue[m])
+        lo, hi = hue[m & (hue < t)], hue[m & (hue >= t)]
+        if lo.size and hi.size and hi.mean() - lo.mean() > 15:
+            m = m & (hue < t)
+    # Third pass on lightness: the shadowed eyelid edge / eyelashes are much darker than the lit conjunctiva.
+    if m.sum() > 200:
+        t = threshold_otsu(L[m])
+        dark, light = L[m & (L < t)], L[m & (L >= t)]
+        if dark.size and light.size and light.mean() - dark.mean() > 15:
+            m = m & (L >= t)
     m = ndimage.binary_closing(ndimage.binary_opening(m, iterations=2), iterations=3)
     m = ndimage.binary_fill_holes(m)
     lbl, n = ndimage.label(m)

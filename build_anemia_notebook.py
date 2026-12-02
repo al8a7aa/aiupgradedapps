@@ -545,7 +545,7 @@ md("""
 The training images are **tight crops of the pink inner eyelid** on a plain background. A live phone photo shows the whole eye and face,
 so before predicting we turn it into the same kind of crop:
 1. **MediaPipe Face Landmarker** finds the face and the **lower eyelid**, and we crop the area just below it (where the pink tissue shows when the lid is pulled down).
-2. **Color segmentation** keeps only the reddest connected region (Otsu threshold on the Lab redness channel) and blacks out the rest.
+2. **Color segmentation** keeps only the reddest connected region (Otsu threshold on the Lab redness channel, then on hue and lightness to drop orange skin, shadows and eyelashes) and blacks out the rest.
 3. **Fallbacks:** no face found (close-up of the eye) → segment the whole photo; segmentation unsure → use the crop as it is.
 Images that are already cropped (flat or transparent background, like the dataset) are left untouched.
 """)
@@ -608,6 +608,20 @@ def segment_conjunctiva(rgb):
     if valid.sum() < 200:
         return None
     m = valid & (a > threshold_otsu(a[valid]))               # the redder part of the region
+    # Second pass on hue: skin/eyelid edge is orange-yellow (hue ~60-75°), conjunctiva is pink-red (~25-40°).
+    # Only split when the region really contains two colour groups (gap > 15°), so a clean crop is never cut in half.
+    hue = np.degrees(np.arctan2(lab[..., 2], a))
+    if m.sum() > 200:
+        t = threshold_otsu(hue[m])
+        lo, hi = hue[m & (hue < t)], hue[m & (hue >= t)]
+        if lo.size and hi.size and hi.mean() - lo.mean() > 15:
+            m = m & (hue < t)
+    # Third pass on lightness: the shadowed eyelid edge / eyelashes are much darker than the lit conjunctiva.
+    if m.sum() > 200:
+        t = threshold_otsu(L[m])
+        dark, light = L[m & (L < t)], L[m & (L >= t)]
+        if dark.size and light.size and light.mean() - dark.mean() > 15:
+            m = m & (L >= t)
     m = ndimage.binary_closing(ndimage.binary_opening(m, iterations=2), iterations=3)
     m = ndimage.binary_fill_holes(m)
     lbl, n = ndimage.label(m)
