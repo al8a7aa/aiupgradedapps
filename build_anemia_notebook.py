@@ -54,7 +54,7 @@ warnings.filterwarnings("ignore")
 # ---------------- CONFIG (change only if the auto-detection below needs help) ----------------
 DATA_SOURCE = "kaggle"       # "kaggle" = download automatically | "upload" = upload a .zip yourself
 KAGGLE_DATASET = "harshwardhanfartale/eyes-defy-anemia"
-HF_SPACE_NAME = "AnemiaEye"  # name of the public web app on Hugging Face (step 13)
+HF_SPACE_NAME = "AEye"  # name of the public web app on Hugging Face (step 13)
 DATA_DIR = "data"            # where the dataset gets extracted
 HB_THRESHOLD = None          # None = WHO by sex (women 12, men 13, unknown 12). Set 11.0 for a children-only dataset
 IMAGE_PATH_FILTER = ""       # e.g. "roi" to use only paths containing "roi" (if the zip has original + cropped versions)
@@ -824,7 +824,7 @@ open(f"{SPACE}/requirements.txt", "w").write("\\n".join([
     "numpy", "scipy", "scikit-image", "pillow", "matplotlib", "mediapipe"]) + "\\n")
 open(f"{SPACE}/packages.txt", "w").write("libgl1\\nlibegl1\\nlibgles2\\n")      # system libraries for MediaPipe
 open(f"{SPACE}/README.md", "w", encoding="utf-8").write(f\'\'\'---
-title: AnemiaEye
+title: AEye
 emoji: 👁️
 colorFrom: red
 colorTo: pink
@@ -834,7 +834,7 @@ python_version: "{sys.version_info.major}.{sys.version_info.minor}"
 app_file: app.py
 pinned: false
 ---
-# AnemiaEye
+# AEye
 Needle-free anemia screening from a photo of the inner eyelid. Screening aid only, not a medical diagnosis.
 \'\'\')
 shutil.make_archive(SPACE, "zip", SPACE)
