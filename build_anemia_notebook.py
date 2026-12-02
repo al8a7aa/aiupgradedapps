@@ -15,7 +15,7 @@ def code(t):
 md("""
 # 👁️ AnemiaEye: anemia screening from a photo of the eye, no needle needed
 
-**Problem:** Anemia affects hundreds of millions of people, especially young children and women.
+**Problem:** WHO estimates anemia affects 40% of children aged 6–59 months, 37% of pregnant women and 30% of women aged 15–49.
 Diagnosis needs a blood test (needle, lab, cost), which is often unavailable in rural clinics.
 
 **Idea:** Doctors check for anemia by pulling down the lower eyelid: a **pale conjunctiva** (inner eyelid) is a classic sign.
@@ -23,8 +23,8 @@ We train AI to make that check objective from a **phone photo**.
 
 | | |
 |---|---|
-| **Dataset** | CP-AnemiC (Ghana): 710 children aged 6–59 months, conjunctiva photos + lab hemoglobin (Hb) values |
-| **Label** | Anemic if **Hb < 11 g/dL** (WHO threshold for children 6–59 months) |
+| **Dataset** | Eyes-Defy-Anemia (Italy + India): conjunctiva photos + lab hemoglobin (Hb), age and sex per patient |
+| **Label** | Anemic if Hb below the WHO threshold: **< 12 g/dL for women, < 13 g/dL for men** (11 for children 6–59 months) |
 | **AI task** | Supervised **binary image classification** (+ bonus: Hb **regression**) |
 | **Models compared** | ① Color features + Logistic Regression ② CNN features (MobileNetV2) + Logistic Regression ③ Fine-tuned CNN |
 | **Metrics** | Accuracy, sensitivity, specificity, F1, ROC-AUC, 5-fold cross-validation |
@@ -34,7 +34,7 @@ We train AI to make that check objective from a **phone photo**.
 
 code("""
 # 1) Setup
-!pip install -q gradio openpyxl xlrd
+!pip install -q gradio openpyxl xlrd kagglehub
 
 import os, re, glob, zipfile, shutil, warnings
 import numpy as np, pandas as pd, matplotlib.pyplot as plt
@@ -52,8 +52,10 @@ from skimage.color import rgb2lab, rgb2hsv
 warnings.filterwarnings("ignore")
 
 # ---------------- CONFIG (change only if the auto-detection below needs help) ----------------
+DATA_SOURCE = "kaggle"       # "kaggle" = download automatically | "upload" = upload a .zip yourself
+KAGGLE_DATASET = "harshwardhanfartale/eyes-defy-anemia"
 DATA_DIR = "data"            # where the dataset gets extracted
-HB_THRESHOLD = 11.0          # WHO anemia cut-off for children 6–59 months (g/dL)
+HB_THRESHOLD = None          # None = WHO by sex (women 12, men 13, unknown 12). Set 11.0 for a children-only dataset
 IMAGE_PATH_FILTER = ""       # e.g. "roi" to use only paths containing "roi" (if the zip has original + cropped versions)
 HB_COLUMN = None             # force the hemoglobin column name, e.g. "Hb_level"
 ID_COLUMN = None             # force the image-ID column name, e.g. "IMAGE_ID"
@@ -67,10 +69,14 @@ print("TensorFlow", tf.__version__, "| GPU:", tf.config.list_physical_devices("G
 """)
 
 md("""
-## 2) Get the dataset (2 minutes)
-1. Open **https://data.mendeley.com/datasets/m53vz6b7fx** (CP-AnemiC, free, for academic use)
-2. Click **"Download All"**, which gives you a `.zip`
-3. Run the next cell and **upload that zip** when asked (or drag it into the Colab file panel first)
+## 2) Get the dataset
+**Default:** the next cell downloads **Eyes-Defy-Anemia** from Kaggle automatically.
+
+If the automatic download fails:
+1. Open **https://www.kaggle.com/datasets/harshwardhanfartale/eyes-defy-anemia** (free Kaggle account), click **Download**, and you get a `.zip`
+2. In the CONFIG cell set `DATA_SOURCE = "upload"`, run it again, then run the next cell and upload the zip
+
+Any other anemia image dataset works the same way (upload its zip): labels come from a spreadsheet with an Hb column, or from folders named *Anemic* / *Non-anemic*.
 """)
 
 code("""
@@ -86,15 +92,27 @@ def extract_all(zip_path, dest):
         except zipfile.BadZipFile:
             pass
 
-zips = [z for z in glob.glob("*.zip") + glob.glob("/content/*.zip")]
 if not os.path.isdir(DATA_DIR) or not os.listdir(DATA_DIR):
-    if not zips:
-        from google.colab import files
-        zips = list(files.upload().keys())
     os.makedirs(DATA_DIR, exist_ok=True)
-    for z in zips:
-        extract_all(z, DATA_DIR)
-print("Extracted. Top-level contents:", os.listdir(DATA_DIR))
+    if DATA_SOURCE == "kaggle":
+        try:
+            import kagglehub
+            src = kagglehub.dataset_download(KAGGLE_DATASET)
+            shutil.copytree(src, DATA_DIR, dirs_exist_ok=True)
+            for z in glob.glob(os.path.join(DATA_DIR, "**", "*.zip"), recursive=True):
+                extract_all(z, os.path.splitext(z)[0]); os.remove(z)
+        except Exception as e:
+            shutil.rmtree(DATA_DIR, ignore_errors=True)
+            raise RuntimeError(f"Kaggle download failed ({e}). Download the zip from the Kaggle page, "
+                               "set DATA_SOURCE = 'upload' in the CONFIG cell, and run again.")
+    else:
+        zips = glob.glob("*.zip") + glob.glob("/content/*.zip")
+        if not zips:
+            from google.colab import files
+            zips = list(files.upload().keys())
+        for z in zips:
+            extract_all(z, DATA_DIR)
+print("Dataset ready. Top-level contents:", os.listdir(DATA_DIR))
 """)
 
 md("""
@@ -120,6 +138,12 @@ all_files = [p for p in glob.glob(os.path.join(DATA_DIR, "**", "*"), recursive=T
 images = [p for p in all_files if p.lower().endswith(IMG_EXT) and "__macosx" not in p.lower()]
 if IMAGE_PATH_FILTER:
     images = [p for p in images if IMAGE_PATH_FILTER.lower() in p.lower()]
+else:
+    # Eyes-Defy-Anemia ships each photo + hand-segmented crops; use the palpebral-conjunctiva crop
+    palp = [p for p in images if re.search(r"(?<!forniceal)_palpebral\\.(png|jpe?g)$", os.path.basename(p).lower())]
+    if len(palp) > 20:
+        print(f"Using the {len(palp)} segmented palpebral-conjunctiva crops (one per eye photo)")
+        images = palp
 tables_paths = [p for p in all_files if p.lower().endswith(TAB_EXT) and "__macosx" not in p.lower()]
 print(f"Found {len(images)} images and {len(tables_paths)} spreadsheet(s): {[os.path.basename(t) for t in tables_paths]}")
 print("Image folders:", pd.Series([os.path.relpath(os.path.dirname(p), DATA_DIR) for p in images]).value_counts().head(10).to_dict())
@@ -150,14 +174,36 @@ img_keys = {
     "folder_digits": [digits(os.path.basename(os.path.dirname(p))) for p in images],
 }
 
-hb_lookup = {}   # (img_key_type, key) -> (hb, row_uid)
-best_info = None
+def find_sex_col(df):
+    for c in df.columns:
+        if any(k in str(c).lower() for k in ["gender", "sex"]):
+            return c
+    return None
+
+def parse_sex(v):
+    s = str(v).strip().lower()
+    return "F" if s[:1] in ("f", "w", "d") else ("M" if s[:1] in ("m", "u") else None)   # d/u = donna/uomo (Italian)
+
+def threshold_for(sex):
+    if HB_THRESHOLD is not None: return HB_THRESHOLD
+    return 13.0 if sex == "M" else 12.0      # WHO: men 13, non-pregnant women 12 (unknown -> 12)
+
+hb_of, sex_of, uid_of = [np.nan] * len(images), [None] * len(images), [None] * len(images)
+rel_parts = [norm(os.path.relpath(p, DATA_DIR)).split("/") for p in images]
 for tp in tables_paths:
+    # a spreadsheet only labels images in its own folder; "India.xlsx" only images under an "India" folder
+    tdir = os.path.dirname(tp)
+    scope = [j for j, p in enumerate(images) if p.startswith(tdir + os.sep)]
+    tstem = norm(os.path.splitext(os.path.basename(tp))[0])
+    narrowed = [j for j in scope if tstem in rel_parts[j]]
+    scope = narrowed or scope
     for ti, df in enumerate(read_tables(tp)):
         hb_col = find_hb_col(df)
-        if hb_col is None:
+        free = [j for j in scope if np.isnan(hb_of[j])]
+        if hb_col is None or not free:
             continue
         hb = pd.to_numeric(df[hb_col], errors="coerce")
+        sex_col = find_sex_col(df)
         cand_cols = [ID_COLUMN] if ID_COLUMN in df.columns else [c for c in df.columns if c != hb_col]
         best = (0, None, None, None)
         for c in cand_cols:
@@ -166,35 +212,33 @@ for tp in tables_paths:
                 dup = keys.duplicated(keep=False)
                 kmap = {k: i for i, k in keys[~dup & hb.notna()].items() if k}
                 for ik, ivals in img_keys.items():
-                    if row_fn_name == "digits" and not ik.endswith("digits"): continue
-                    if row_fn_name == "norm" and ik.endswith("digits"): continue
-                    rate = np.mean([v in kmap for v in ivals]) if ivals else 0
+                    if (row_fn_name == "digits") != ik.endswith("digits"): continue
+                    rate = np.mean([ivals[j] in kmap for j in free])
                     if rate > best[0]:
                         best = (rate, c, ik, kmap)
         rate, c, ik, kmap = best
-        if rate > 0:
-            print(f"  {os.path.basename(tp)} (sheet {ti}): Hb column = '{hb_col}', ID column = '{c}', "
-                  f"match via image {ik}: {rate*100:.0f}% of images")
-            for k, i in kmap.items():
-                hb_lookup.setdefault((ik, k), (float(hb[i]), f"{tp}:{ti}:{i}"))
-            if best_info is None or rate > best_info[0]:
-                best_info = (rate, hb_col, c, ik)
+        if rate == 0:
+            continue
+        print(f"  {os.path.relpath(tp, DATA_DIR)} (sheet {ti}): Hb column = '{hb_col}', ID column = '{c}'"
+              f"{', sex column = ' + repr(sex_col) if sex_col else ''}: matched {rate*100:.0f}% of {len(free)} images")
+        for j in free:
+            i = kmap.get(img_keys[ik][j])
+            if i is not None:
+                hb_of[j], uid_of[j] = float(hb[i]), f"{tp}:{ti}:{i}"
+                sex_of[j] = parse_sex(df[sex_col][i]) if sex_col else None
 
 rows = []
 for j, p in enumerate(images):
-    hb_val, uid = np.nan, None
-    for ik in img_keys:
-        hit = hb_lookup.get((ik, img_keys[ik][j]))
-        if hit:
-            hb_val, uid = hit; break
+    hb_val, uid = hb_of[j], uid_of[j]
     label = np.nan
     if not np.isnan(hb_val):
-        label = int(hb_val < HB_THRESHOLD)
+        label = int(hb_val < threshold_for(sex_of[j]))
     else:   # fallback: folder names like "Anemic" / "Non-anemic"
         parts = norm(os.path.relpath(p, DATA_DIR)).replace("/", " ")
         if re.search(r"non[_ ]?an(a)?emi", parts): label = 0
         elif re.search(r"an(a)?emi", parts): label = 1
-    rows.append({"path": p, "hb": hb_val, "label": label, "group": uid or norm(os.path.basename(p))})
+    rows.append({"path": p, "hb": hb_val, "sex": sex_of[j], "label": label,
+                 "group": uid or norm(os.path.relpath(p, DATA_DIR))})
 
 df = pd.DataFrame(rows).dropna(subset=["label"]).reset_index(drop=True)
 df["label"] = df["label"].astype(int)
@@ -217,7 +261,11 @@ plt.suptitle("Conjunctiva photos: anemic (top) vs non-anemic (bottom)"); plt.tig
 plt.savefig("samples.png", dpi=150); plt.show()
 if df.hb.notna().any():
     plt.figure(figsize=(6, 3)); plt.hist(df.hb.dropna(), bins=30)
-    plt.axvline(HB_THRESHOLD, c="r", ls="--", label=f"WHO threshold {HB_THRESHOLD} g/dL")
+    if HB_THRESHOLD is not None:
+        plt.axvline(HB_THRESHOLD, c="r", ls="--", label=f"WHO threshold {HB_THRESHOLD} g/dL")
+    else:
+        plt.axvline(12, c="r", ls="--", label="WHO threshold women 12 g/dL")
+        plt.axvline(13, c="darkred", ls=":", label="WHO threshold men 13 g/dL")
     plt.xlabel("Hemoglobin (g/dL)"); plt.legend(); plt.tight_layout(); plt.savefig("hb_distribution.png", dpi=150); plt.show()
 """)
 
@@ -440,7 +488,7 @@ def screen(image):
     txt = ""
     if hb_model is not None:
         hb_est = float(hb_model.predict(np.hstack([embed(img[None]), color_features(img[None])]))[0])
-        txt = f"**Estimated hemoglobin:** ~{hb_est:.1f} g/dL (WHO anemia threshold: {HB_THRESHOLD} g/dL)\\n\\n"
+        txt = f"**Estimated hemoglobin:** ~{hb_est:.1f} g/dL (WHO anemia threshold: {HB_THRESHOLD or '12 women / 13 men'} g/dL)\\n\\n"
     if p >= 0.5:
         txt = (f"### 🔴 Likely ANEMIC ({p*100:.0f}%)\\n" + txt +
                "➡️ Refer for a blood hemoglobin test and nutritional / iron assessment.\\n\\n"
@@ -461,7 +509,7 @@ demo = gr.Interface(
     title="👁️ AnemiaEye: needle-free anemia screening",
     description=(f"Pull down the lower eyelid, take a photo, and crop it to the pink inner eyelid. "
                  f"Model: {BEST} | Test accuracy **{results.loc[BEST, 'Accuracy']*100:.1f}%** | "
-                 f"ROC-AUC **{results.loc[BEST, 'ROC-AUC']:.2f}** | Trained on CP-AnemiC (Ghana, children 6–59 months)"),
+                 f"ROC-AUC **{results.loc[BEST, 'ROC-AUC']:.2f}** | Trained on {len(df)} conjunctiva images with lab hemoglobin values"),
 )
 demo.launch(share=True)
 """)
