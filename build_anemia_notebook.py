@@ -112,6 +112,10 @@ if not os.path.isdir(DATA_DIR) or not os.listdir(DATA_DIR):
             from google.colab import files
             zips = list(files.upload().keys())
         for z in zips:
+            if not zipfile.is_zipfile(z):
+                raise RuntimeError(f"'{z}' is not a valid zip file: it may be corrupted or only partly "
+                                   "downloaded/uploaded. Download it again and re-upload.")
+            print("Extracting", z)
             extract_all(z, DATA_DIR)
 print("Dataset ready. Top-level contents:", os.listdir(DATA_DIR))
 """)
