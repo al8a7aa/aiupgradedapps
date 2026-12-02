@@ -1,54 +1,78 @@
-# Hackathon medical AI notebooks
+<p align="center"><img src="assets/aeye-logo.svg" width="140" alt="AEye logo"></p>
 
-- **`AnemiaEye.ipynb`** (main project): needle-free anemia screening from a photo of the inner eyelid (Eyes-Defy-Anemia dataset)
-- `MalariaScan.ipynb` (backup): malaria detection from blood-cell images
-
-## 👁️ AnemiaEye: quick start (Google Colab)
-1. Dataset: **Eyes-Defy-Anemia** downloads automatically from Kaggle (fallback: download the zip from https://www.kaggle.com/datasets/harshwardhanfartale/eyes-defy-anemia and set `DATA_SOURCE = "upload"`)
-2. Open `AnemiaEye.ipynb` in Colab → **Runtime → Change runtime type → T4 GPU**
-3. Run the cells in order
-4. The notebook auto-detects images + the hemoglobin spreadsheet (label = Hb below the WHO threshold: 12 g/dL women, 13 g/dL men).
-   If detection fails, set `HB_COLUMN` / `ID_COLUMN` in the CONFIG cell.
-5. It compares 3 models (color features, CNN features, fine-tuned CNN), picks the best on validation, reports test accuracy,
-   sensitivity/specificity, AUC, 5-fold CV, Grad-CAM, and launches a Gradio app with a public link.
-
-Slide images produced: `samples.png`, `hb_distribution.png`, `evaluation.png`, `gradcam.png`.
+<h1 align="center">AEye</h1>
+<p align="center"><b>Anemia screening from a single photo of the eye. No needle, no lab.</b></p>
 
 ---
 
-# 🦟 MalariaScan: AI malaria screening from blood smear images
+## The problem
+Anemia affects about **40% of children aged 6–59 months**, **37% of pregnant women** and **30% of women aged 15–49** worldwide ([WHO](https://www.who.int/news-room/fact-sheets/detail/anaemia)).
+Diagnosis needs a blood test: a needle, a lab and a trained technician, which many rural clinics do not have.
+Doctors also look for a pale inner eyelid, but that check is subjective.
 
-A hackathon project: a CNN (MobileNetV2 transfer learning) that classifies a single blood-cell image as
-**infected** or **healthy**, shows a Grad-CAM heatmap of where it looked, and runs as a web app (Gradio).
+## What AEye does
+AEye makes the eyelid check objective. A health worker takes one phone photo of the pulled-down lower eyelid, and AEye returns:
+- the **anemia risk** (supervised binary image classification),
+- an **estimated hemoglobin value** (regression),
+- the **next step** (get a blood test, or no urgent action),
+- a **heatmap** of the tissue the model looked at (Grad-CAM).
+
+It is a **screening aid**: it decides who needs a blood test. It does not replace one.
+
+<p align="center"><img src="assets/screen-landing.png" width="49%" alt="AEye landing page"> <img src="assets/screen-guide.png" width="49%" alt="AEye photo guide"></p>
+
+## How it works
+1. **Capture.** A 4-step in-app guide shows how to take a correct photo: good light without flash, lower eyelid pulled down, phone 10–15 cm away, eyes looking up.
+2. **Isolate.** MediaPipe face landmarks, or iris detection on close-ups, locate the eye. Colour segmentation in Lab space then keeps only the pink inner eyelid: it removes skin, eyelashes, shadows and glare, and keeps the outer crescent so the crop matches the hand-made training crops.
+3. **Assess.** The image is standardised exactly as in training (background removed, cropped, padded, resized), then scored by the trained model.
+
+## Data and model
+| | |
+|---|---|
+| **Dataset** | [Eyes-Defy-Anemia](https://www.kaggle.com/datasets/harshwardhanfartale/eyes-defy-anemia): conjunctiva photos from Italy and India with lab hemoglobin, sex and age |
+| **Label** | Anemic if hemoglobin is below the WHO threshold: 12 g/dL for women, 13 g/dL for men |
+| **Split** | By patient (train / validation / test), so no patient appears in both training and test |
+| **Models compared** | (1) colour features + logistic regression, (2) MobileNetV2 deep features + logistic regression, (3) fine-tuned MobileNetV2 |
+| **Selection** | Best model chosen on validation, reported once on the unseen test set, plus 5-fold cross-validation |
+| **Augmentation** | Flips, small rotations, zoom and brightness only: colour is never changed, because colour is the medical signal |
+
+### Results
+| Metric | Value |
+|---|---|
+| Test accuracy | [__]% (majority-class baseline [__]%) |
+| Sensitivity (anemic cases detected) | [__]% |
+| Specificity (healthy cases cleared) | [__]% |
+| ROC-AUC | [__] |
+| 5-fold cross-validation accuracy | [__]% ± [__] |
+| Hemoglobin estimate, mean absolute error | [__] g/dL |
 
 ## Run it (Google Colab)
-1. Open `MalariaScan.ipynb` in Colab (File → Upload notebook, or File → Open notebook → GitHub).
-2. **Runtime → Change runtime type → T4 GPU**
-3. **Runtime → Run all** (about 15 minutes in total)
-4. The last cell prints a public `gradio.live` link: that's the app.
+1. Open `AEye.ipynb` in [Google Colab](https://colab.research.google.com) and choose **Runtime → Change runtime type → T4 GPU**.
+2. In the CONFIG cell, set `DATA_SOURCE = "upload"` (or `"kaggle"` to download automatically) and `HB_THRESHOLD = None`.
+3. Run the cells in order and upload the Kaggle zip when asked. Training takes about 15 minutes.
+4. Step 12 launches the AEye web app and prints a public link that opens on any phone.
 
-## What you get for the presentation
-| File | Use |
+**Already trained and only want the new interface?** Paste `app/AEye_UI_update_cell.py` into a new cell in the same Colab session and run it. No retraining is needed.
+
+**Run on your own computer:** step 13 creates `anemiaeye_webapp.zip` (press Enter to skip the Hugging Face upload). Unzip it, then run `pip install -r requirements.txt` and `GRADIO_SHARE=True python app.py`.
+
+## Repository
+| Path | What it is |
 |---|---|
-| `samples.png` | Slide: what the data looks like |
-| `training_curves.png` | Slide: training process |
-| `evaluation.png` | Slide: **test accuracy**, confusion matrix, ROC curve |
-| `gradcam.png` | Slide: explainability |
-| `malariascan.keras` | The trained model |
+| `AEye.ipynb` | The full pipeline: data loading, labels, training, evaluation, auto-crop, web app |
+| `build_aeye_notebook.py` | Generates `AEye.ipynb`; the app's preprocessing is copied from the notebook so both always match |
+| `app/app_template.py`, `app/ui_section.py` | The web app (Gradio) and its interface |
+| `app/app.py` | The generated web app, as packaged by step 13 |
+| `app/AEye_UI_update_cell.py` | Swaps the newest interface into a running Colab session |
+| `assets/` | Logo and screenshots |
 
-## Facts for the slides
-- **Dataset:** NIH Malaria Cell Images, 27,558 images, 50% infected / 50% healthy (balanced, so accuracy is a fair metric)
-- **Split:** 80% train / 10% validation / 10% test (test images never seen in training)
-- **AI task:** supervised binary image classification
-- **Model:** MobileNetV2 pre-trained on ImageNet + new head; phase 1 trains the head, phase 2 fine-tunes the top 40 layers
-- **Published results on this dataset:** ~95–98% accuracy (e.g. [PMC7601431](https://pmc.ncbi.nlm.nih.gov/articles/PMC7601431))
+## Limitations
+- Trained on a limited population from two countries. Results need validation on local patients and phones.
+- Lighting and phone cameras change colours: use daylight and no flash.
+- AEye is a screening aid, not a medical diagnosis. Always confirm a result with a blood test.
 
-`build_notebook.py` regenerates the notebook if you edit it.
+## Next steps
+Collect local phone photos with blood tests through partner clinics, run the model on the phone with TensorFlow Lite for offline use, add a colour reference card, and add an Arabic interface.
 
-⚠️ Screening aid only, not a medical diagnosis.
-
-## 🌐 The web app (`app/`)
-Step 13 of `AnemiaEye.ipynb` packages the trained model into a web app and publishes it as a free Hugging Face Space
-(permanent link, works on phones). `app/app_template.py` is the app layout; the build script fills in the notebook's own
-preprocessing/prediction functions to produce `app/app.py`, so the web app and the notebook always run the same code.
-Run locally (after step 13 created `anemiaeye_webapp/`): `cd anemiaeye_webapp && pip install -r requirements.txt && python app.py`
+---
+<p align="center">Built during a 5-hour hackathon, December 2026 · [Team name]</p>

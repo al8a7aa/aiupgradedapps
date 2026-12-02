@@ -1,4 +1,4 @@
-"""Generates AnemiaEye.ipynb (Google Colab notebook). Run: python build_anemia_notebook.py"""
+"""Generates AEye.ipynb (Google Colab notebook). Run: python build_aeye_notebook.py"""
 import json
 
 cells = []
@@ -13,7 +13,7 @@ def code(t):
 
 
 md("""
-# 👁️ AnemiaEye: anemia screening from a photo of the eye, no needle needed
+# AEye: anemia screening from a photo of the eye, no needle needed
 
 **Problem:** WHO estimates anemia affects 40% of children aged 6–59 months, 37% of pregnant women and 30% of women aged 15–49.
 Diagnosis needs a blood test (needle, lab, cost), which is often unavailable in rural clinics.
@@ -868,6 +868,6 @@ nb = {"cells": cells, "metadata": {"accelerator": "GPU", "colab": {"provenance":
 for c in nb["cells"]:
     lines = c["source"].split("\n")
     c["source"] = [l + "\n" for l in lines[:-1]] + [lines[-1]]
-with open("AnemiaEye.ipynb", "w", encoding="utf-8") as f:
+with open("AEye.ipynb", "w", encoding="utf-8") as f:
     json.dump(nb, f, indent=1, ensure_ascii=False)
-print("Wrote AnemiaEye.ipynb with", len(cells), "cells")
+print("Wrote AEye.ipynb with", len(cells), "cells")
