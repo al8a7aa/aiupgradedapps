@@ -118,4 +118,4 @@ Dataset crop examples: `assets/dataset-examples/`.
 Collect local phone photos with blood tests through partner clinics, run the model on the phone with TensorFlow Lite for offline use, add a colour reference card, and add an Arabic interface.
 
 ---
-<p align="center">Built during a 5-hour hackathon, December 2026 · [Team name]</p>
+<p align="center">Built during a 5-hour hackathon, December 2026 · Team AEye</p>
