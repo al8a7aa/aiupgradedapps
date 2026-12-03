@@ -74,6 +74,7 @@ except Exception as e:
 import os, json, inspect, html as _html
 import numpy as np
 import gradio as gr
+from PIL import Image
 
 APP_NAME = "AEye"
 
@@ -261,8 +262,9 @@ def analyze(image, use_auto_crop):
             return (gr.update(), gr.update(), None, *[gr.update() for _ in SCREENS])
         p = float(predict_prob(img))
         hb = None
-        if hb_model is not None:
-            hb = float(np.clip(hb_model.predict(np.hstack([embed(img[None]), color_features(img[None])]))[0], 4.0, 20.0))
+        _hb = globals().get("hb_model")
+        if _hb is not None:
+            hb = float(np.clip(_hb.predict(np.hstack([embed(img[None]), color_features(img[None])]))[0], 4.0, 20.0))
         heat = (overlay(img, gradcam(img)) * 255).astype("uint8")
         heat[img.max(-1) == 0] = 0
     except Exception as e:
@@ -296,10 +298,10 @@ CSS = r"""
   --ae-text:#E8EDF7; --ae-muted:#8D9AB6; --ae-navy:#0B1F4D; --ae-brand:#A9BFFF; --ae-accent:#7C9CFF;
   --ae-bad:#F26B76; --ae-bad-s:rgba(242,107,118,.12); --ae-good:#3FCB95; --ae-good-s:rgba(63,203,149,.12); --ae-pink:#F09AA0; }
 body, gradio-app, .gradio-container, .main, .wrap { background: var(--ae-bg) !important; }
-.gradio-container { max-width: 1040px !important; margin: 0 auto !important; padding: 12px 20px 32px !important;
+.gradio-container { width: 100% !important; max-width: 1040px !important; margin: 0 auto !important; padding: 12px 20px 32px !important;
   font-feature-settings: "tnum" 1, "ss01" 1; color: var(--ae-text); }
 footer { display: none !important; }
-.ae-screen { animation: aeIn .45s cubic-bezier(.2,.8,.2,1) both; }
+.ae-screen { width: 100% !important; animation: aeIn .45s cubic-bezier(.2,.8,.2,1) both; }
 @keyframes aeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
 
 /* logo */
@@ -446,7 +448,20 @@ _style = dict(theme=THEME, css=CSS, js=FORCE_DARK)
 _blocks_kw = {k: v for k, v in _style.items() if k in _bp}
 _launch_kw = {k: v for k, v in _style.items() if k not in _bp}
 _ex_dir = os.path.join(HERE, "examples")
-EXAMPLES = sorted(os.path.join(_ex_dir, f) for f in os.listdir(_ex_dir)) if os.path.isdir(_ex_dir) else []
+
+
+def _readable(path):
+    """True if the file is an image that opens; unreadable sample files are skipped instead of breaking the app."""
+    try:
+        with Image.open(path) as im:
+            im.load()
+        return True
+    except Exception:
+        return False
+
+
+EXAMPLES = sorted(os.path.join(_ex_dir, f) for f in os.listdir(_ex_dir)
+                  if f.lower().endswith((".png", ".jpg", ".jpeg")) and _readable(os.path.join(_ex_dir, f))) if os.path.isdir(_ex_dir) else []
 TO_TOP = "() => window.scrollTo({top: 0, behavior: 'smooth'})"
 
 with gr.Blocks(title="AEye: anemia screening from a photo of the eye", **_blocks_kw) as demo:

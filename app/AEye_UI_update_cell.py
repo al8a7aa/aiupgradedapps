@@ -1,7 +1,8 @@
 # ===================== AEye UI UPDATE =====================
 # Paste this into a NEW cell in the SAME Colab session where the model is already trained, and run it.
-# It only replaces the app's look and the live-photo auto-crop. No retraining, no dataset reload.
-import os, json, numpy as np, gradio as gr
+# It replaces the app's look (AEye, dark theme) and the live-photo auto-crop, and makes the app use the model with the
+# best cross-validation score instead of the one picked on the small validation set. No retraining, no dataset reload.
+import os, json, numpy as np, pandas as pd, gradio as gr
 from PIL import Image
 from scipy import ndimage
 from skimage.color import rgb2lab, rgb2hsv
@@ -14,25 +15,59 @@ landmarker = globals().get("landmarker")
 if landmarker is not None:
     import mediapipe as mp
 
-FINAL_KIND = globals().get("FINAL_KIND") or {"①": "colour", "②": "deep", "③": "cnn"}.get(str(BEST)[:1], "colour")
-if "predict_prob" not in globals():
+# ---- choose BEST by cross-validation (not by the small validation set) ----
+_KIND = {"①": "colour", "②": "deep", "③": "cnn"}
+if "FINAL_KIND" in globals():
+    # Step 11b (reliability upgrade) already ran: it chose the model by 5x5 repeated cross-validation
+    # and defined a mirror-averaged predict_prob(). Keep its choice.
+    print(f"Model chosen by 5x5 repeated cross-validation (step 11b): {BEST}")
+else:
+    _cv = globals().get("cv_scores") or {}
+    if _cv:
+        BEST = max(_cv, key=lambda k: _cv[k]["mean"])
+        print(f"Model chosen by 5-fold cross-validation: {BEST} ({_cv[BEST]['mean'] * 100:.1f}% ± {_cv[BEST]['std'] * 100:.1f})")
+    else:
+        print(f"No cross-validation scores in this session; keeping {BEST}")
+    FINAL_KIND = _KIND.get(str(BEST)[:1], "colour")
+
     def predict_prob(img_uint8):
+        """Risk of anemia for one prepared 224x224 image, with the cross-validated model."""
         X = img_uint8[None]
-        if BEST.startswith("①"): return float(model_color.predict_proba(color_features(X))[0, 1])
-        if BEST.startswith("②"): return float(model_deep.predict_proba(embed(X))[0, 1])
+        if FINAL_KIND == "colour": return float(model_color.predict_proba(color_features(X))[0, 1])
+        if FINAL_KIND == "deep": return float(model_deep.predict_proba(embed(X))[0, 1])
         return float(cnn_prob(X)[0])
 
-if os.path.exists("config.json"):
-    CFG = json.load(open("config.json", encoding="utf-8"))
-else:
-    CFG = {"best_model": BEST, "hb_threshold": HB_THRESHOLD,
-           "n_photos": int(df.is_original.sum()) if "is_original" in df else len(df),
-           "metrics": {k: float(v) for k, v in results.loc[BEST].items()}, "cv": globals().get("cv_scores", {})}
+CFG = json.load(open("config.json", encoding="utf-8")) if os.path.exists("config.json") else {}
+if CFG.get("best_model") != BEST and "results" in globals() and BEST in results.index:
+    # config.json still names the old (validation-picked) model: update it so the app and step 13 use the CV choice
+    CFG.update(best_model=BEST, final_kind=FINAL_KIND,
+               metrics={k: float(v) for k, v in results.loc[BEST].items() if pd.notna(v)},
+               cv=globals().get("cv_scores", CFG.get("cv", {})))
+    json.dump(CFG, open("config.json", "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+CFG.setdefault("best_model", BEST)
+CFG.setdefault("hb_threshold", globals().get("HB_THRESHOLD"))
+CFG.setdefault("n_photos", int(df.is_original.sum()) if "is_original" in df else len(df))
+CFG.setdefault("cv", globals().get("cv_scores", {}))
+if "metrics" not in CFG and "results" in globals() and BEST in results.index:
+    CFG["metrics"] = {k: float(v) for k, v in results.loc[BEST].items() if pd.notna(v)}
+HB_THRESHOLD = CFG.get("hb_threshold")
+
+# ---- sample photos for the app (unreadable or broken images are skipped) ----
 HERE = os.getcwd()
-if not os.path.isdir("examples"):
-    os.makedirs("examples", exist_ok=True)
+os.makedirs("examples", exist_ok=True)
+def _opens(path):
+    try:
+        with Image.open(path) as im:
+            im.load()
+        return True
+    except Exception:
+        return False
+if not any(f.lower().endswith((".png", ".jpg", ".jpeg")) and _opens(os.path.join("examples", f)) for f in os.listdir("examples")):
     for i in range(min(6, len(X_te))):
-        Image.fromarray(X_te[i]).save(f"examples/{'anemic' if y_te[i] else 'normal'}_{i}.png")
+        try:
+            Image.fromarray(np.asarray(X_te[i]).astype("uint8")).save(f"examples/{'anemic' if y_te[i] else 'normal'}_{i}.png")
+        except Exception as e:
+            print(f"Skipping sample image {i}: {e}")
 
 # ---- latest live-photo auto-crop (iris search, skin removal, eyelid crescent) ----
 LOWER_LID = {"right eye": [33, 7, 163, 144, 145, 153, 154, 155, 133],      # face-mesh landmark ids
@@ -200,6 +235,7 @@ def auto_crop(image):
 import os, json, inspect, html as _html
 import numpy as np
 import gradio as gr
+from PIL import Image
 
 APP_NAME = "AEye"
 
@@ -387,8 +423,9 @@ def analyze(image, use_auto_crop):
             return (gr.update(), gr.update(), None, *[gr.update() for _ in SCREENS])
         p = float(predict_prob(img))
         hb = None
-        if hb_model is not None:
-            hb = float(np.clip(hb_model.predict(np.hstack([embed(img[None]), color_features(img[None])]))[0], 4.0, 20.0))
+        _hb = globals().get("hb_model")
+        if _hb is not None:
+            hb = float(np.clip(_hb.predict(np.hstack([embed(img[None]), color_features(img[None])]))[0], 4.0, 20.0))
         heat = (overlay(img, gradcam(img)) * 255).astype("uint8")
         heat[img.max(-1) == 0] = 0
     except Exception as e:
@@ -422,10 +459,10 @@ CSS = r"""
   --ae-text:#E8EDF7; --ae-muted:#8D9AB6; --ae-navy:#0B1F4D; --ae-brand:#A9BFFF; --ae-accent:#7C9CFF;
   --ae-bad:#F26B76; --ae-bad-s:rgba(242,107,118,.12); --ae-good:#3FCB95; --ae-good-s:rgba(63,203,149,.12); --ae-pink:#F09AA0; }
 body, gradio-app, .gradio-container, .main, .wrap { background: var(--ae-bg) !important; }
-.gradio-container { max-width: 1040px !important; margin: 0 auto !important; padding: 12px 20px 32px !important;
+.gradio-container { width: 100% !important; max-width: 1040px !important; margin: 0 auto !important; padding: 12px 20px 32px !important;
   font-feature-settings: "tnum" 1, "ss01" 1; color: var(--ae-text); }
 footer { display: none !important; }
-.ae-screen { animation: aeIn .45s cubic-bezier(.2,.8,.2,1) both; }
+.ae-screen { width: 100% !important; animation: aeIn .45s cubic-bezier(.2,.8,.2,1) both; }
 @keyframes aeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
 
 /* logo */
@@ -572,7 +609,20 @@ _style = dict(theme=THEME, css=CSS, js=FORCE_DARK)
 _blocks_kw = {k: v for k, v in _style.items() if k in _bp}
 _launch_kw = {k: v for k, v in _style.items() if k not in _bp}
 _ex_dir = os.path.join(HERE, "examples")
-EXAMPLES = sorted(os.path.join(_ex_dir, f) for f in os.listdir(_ex_dir)) if os.path.isdir(_ex_dir) else []
+
+
+def _readable(path):
+    """True if the file is an image that opens; unreadable sample files are skipped instead of breaking the app."""
+    try:
+        with Image.open(path) as im:
+            im.load()
+        return True
+    except Exception:
+        return False
+
+
+EXAMPLES = sorted(os.path.join(_ex_dir, f) for f in os.listdir(_ex_dir)
+                  if f.lower().endswith((".png", ".jpg", ".jpeg")) and _readable(os.path.join(_ex_dir, f))) if os.path.isdir(_ex_dir) else []
 TO_TOP = "() => window.scrollTo({top: 0, behavior: 'smooth'})"
 
 with gr.Blocks(title="AEye: anemia screening from a photo of the eye", **_blocks_kw) as demo:

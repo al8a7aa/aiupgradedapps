@@ -315,14 +315,24 @@ def prepare(img):
     canvas[(side - h) // 2:(side - h) // 2 + h, (side - w) // 2:(side - w) // 2 + w] = x
     return np.asarray(Image.fromarray(canvas.clip(0, 255).astype("uint8")).resize((IMG_SIZE, IMG_SIZE), Image.BILINEAR))
 
-# Look at the data (after standardization)
+# Look at the data (after standardization). Unreadable files are skipped, never crash the notebook.
 fig, ax = plt.subplots(2, 6, figsize=(14, 5))
 for row, lab in enumerate([1, 0]):
-    sub = df[df.label == lab].sample(min(6, (df.label == lab).sum()), random_state=SEED)
-    for k, (_, r) in enumerate(sub.iterrows()):
-        ax[row, k].imshow(prepare(Image.open(r.path))); ax[row, k].axis("off")
+    k = 0
+    for _, r in df[df.label == lab].sample(frac=1, random_state=SEED).iterrows():
+        if k >= 6:
+            break
+        try:
+            shown = prepare(Image.open(r.path))
+        except Exception as e:
+            print(f"⚠️ Skipping unreadable image {r.path}: {e}")
+            continue
+        ax[row, k].imshow(shown); ax[row, k].axis("off")
         hb_txt = f"Hb {r.hb:.1f}" if not np.isnan(r.hb) else ""
         ax[row, k].set_title(f"{'ANEMIC' if lab else 'normal'} {hb_txt}", color="red" if lab else "green", fontsize=9)
+        k += 1
+    for j in range(k, 6):
+        ax[row, j].axis("off")
 plt.suptitle("Conjunctiva photos: anemic (top) vs non-anemic (bottom)"); plt.tight_layout()
 plt.savefig("samples.png", dpi=150); plt.show()
 if df.hb.notna().any():
@@ -354,10 +364,19 @@ if not INCLUDE_AUGMENTED_IN_TRAIN:
 assert not set(train.group) & set(test.group), "leak: same photo in train and test"
 print(f"Train {len(train)} | Val {len(val)} | Test {len(test)}  (test is never used for training or model choice)")
 
-def load(paths):
-    return np.stack([prepare(Image.open(p)) for p in paths]).astype("uint8")
-X_tr, X_val, X_te = load(train.path), load(val.path), load(test.path)
+def load(frame):
+    \"\"\"Load and standardize every image of a split. A file that cannot be opened is skipped (with a warning),
+    and its row is dropped too, so images, labels and the table always stay aligned.\"\"\"
+    imgs, keep = [], []
+    for i, p in enumerate(frame.path):
+        try:
+            imgs.append(prepare(Image.open(p))); keep.append(i)
+        except Exception as e:
+            print(f"⚠️ Skipping unreadable image {p}: {e}")
+    return np.stack(imgs).astype("uint8"), frame.iloc[keep].reset_index(drop=True)
+(X_tr, train), (X_val, val), (X_te, test) = load(train), load(val), load(test)
 y_tr, y_val, y_te = train.label.values, val.label.values, test.label.values
+print(f"Loaded: train {len(X_tr)} | val {len(X_val)} | test {len(X_te)}")
 """)
 
 md("""
@@ -457,6 +476,7 @@ print(f"③ Fine-tuned CNN, validation accuracy: {accuracy_score(y_val, cnn_prob
 
 md("""
 ## 8) Final results on the unseen **test set** (these go in the presentation)
+The model is **chosen by 5-fold cross-validation** (grouped by patient), then reported once on the test set.
 """)
 
 code("""
@@ -474,13 +494,10 @@ def metrics(y, p):
 
 results = pd.DataFrame({k: metrics(y_te, v) for k, v in probs_test.items()}).T
 results["Val accuracy"] = [accuracy_score(y_val, v >= 0.5) for v in probs_val.values()]
-BEST = results["Val accuracy"].idxmax()          # chosen on VALIDATION, reported on TEST (no cheating)
-display((results * 100).round(1).style.highlight_max(axis=0, color="#c6efce"))
-print(f"\\n🏆 Selected model (best on validation): {BEST}")
-print(f"✅ TEST ACCURACY: {results.loc[BEST, 'Accuracy']*100:.1f}%  |  ROC-AUC: {results.loc[BEST, 'ROC-AUC']:.3f}  "
-      f"|  baseline (always guess majority): {max(y_te.mean(), 1-y_te.mean())*100:.1f}%")
 
-# Robustness: 5-fold cross-validation (grouped by patient) on train+val for models ① and ②
+# Model choice by 5-fold cross-validation (grouped by patient) on train+val, NOT by the small validation set:
+# with ~20 validation photos one photo moves accuracy by ~5 points, so the validation winner is mostly luck.
+# (Our first run picked the fine-tuned CNN on validation; on the test set it caught only 36% of anemic cases.)
 F_all, E_all = np.vstack([F_tr, F_val]), np.vstack([E_tr, E_val]); y_all = np.concatenate([y_tr, y_val])
 g_all = pd.concat([train.group, val.group]).values
 o_all = np.concatenate([train.is_original.values, val.is_original.values])     # CV on original photos only
@@ -490,6 +507,15 @@ for name, mdl, X in [("① Color + LogReg", model_color, F_all), ("② CNN featu
     s = cross_val_score(mdl, X[o_all], y_all[o_all], cv=cv, groups=g_all[o_all], scoring="accuracy")
     cv_scores[name] = {"mean": float(s.mean()), "std": float(s.std())}
     print(f"5-fold CV {name}: {s.mean()*100:.1f}% ± {s.std()*100:.1f}%")
+# The fine-tuned CNN takes minutes per training, so it is not cross-validated and is not a candidate.
+results["5-fold CV"] = [cv_scores[k]["mean"] if k in cv_scores else np.nan for k in results.index]
+BEST = max(cv_scores, key=lambda k: cv_scores[k]["mean"])   # chosen by CROSS-VALIDATION, reported once on TEST
+display((results * 100).round(1).style.highlight_max(axis=0, color="#c6efce"))
+print(f"\\n🏆 Selected model (best 5-fold cross-validation): {BEST}  "
+      f"({cv_scores[BEST]['mean']*100:.1f}% ± {cv_scores[BEST]['std']*100:.1f})")
+print(f"✅ TEST ACCURACY: {results.loc[BEST, 'Accuracy']*100:.1f}%  |  sensitivity: "
+      f"{results.loc[BEST, 'Sensitivity (anemic caught)']*100:.1f}%  |  ROC-AUC: {results.loc[BEST, 'ROC-AUC']:.3f}  "
+      f"|  baseline (always guess majority): {max(y_te.mean(), 1-y_te.mean())*100:.1f}%")
 
 fig, ax = plt.subplots(1, 3, figsize=(17, 4.5))
 (results[["Accuracy", "Sensitivity (anemic caught)", "Specificity", "ROC-AUC"]] * 100).plot.bar(ax=ax[0], rot=0)
@@ -549,7 +575,7 @@ json.dump({"color": linear_to_json(model_color), "deep": linear_to_json(model_de
            "hb": linear_to_json(hb_model) if hb_model is not None else None}, open("linear_models.json", "w"))
 json.dump({"img_size": IMG_SIZE, "best_model": BEST, "hb_threshold": HB_THRESHOLD,
            "n_photos": int(df.is_original.sum()), "dataset": DATASET_LABEL,
-           "metrics": {k: float(v) for k, v in results.loc[BEST].items()}, "cv": cv_scores},
+           "metrics": {k: float(v) for k, v in results.loc[BEST].items() if pd.notna(v)}, "cv": cv_scores},
           open("config.json", "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 for i in range(min(6, len(test))):
     tag = "anemic" if y_te[i] else "normal"
@@ -769,9 +795,9 @@ code(open(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "app", "re
 
 md("""
 ## 12) The web app: screening from a photo
-This launches **the same web app** that step 13 publishes, connected to the models you just trained: English / العربية switch,
-photo upload or camera, automatic eyelid crop (step 11), a result card with the anemia risk, an **estimated hemoglobin** scale,
-the next step to take, and "what the AI analyzed". `share=True` creates a public link (valid ~72 h) for phones and judges.
+This launches **the same AEye web app** that step 13 publishes, connected to the models you just trained: dark theme,
+opening animation, a 4-step photo guide, photo upload or camera, automatic eyelid crop (step 11), a result card with the anemia risk,
+an **estimated hemoglobin** scale, the next step to take, and "what the model analyzed". `share=True` creates a public link (valid ~72 h) for phones and judges.
 """)
 
 code("""
@@ -810,6 +836,11 @@ _template = open(_os.path.join(_here, "app", "app_template.py"), encoding="utf-8
 APP_PY = _template.replace("# @@CORE@@", "\n\n\n".join(_found[n] for n in _CORE_NAMES))
 open(_os.path.join(_here, "app", "app.py"), "w", encoding="utf-8").write(APP_PY)
 UI_PY = _template.split("# @@UI_START@@")[1].split("# @@UI_END@@")[0]
+# Keep the two other copies of the UI in sync with the template: app/ui_section.py and the Colab UI-update cell
+open(_os.path.join(_here, "app", "ui_section.py"), "w", encoding="utf-8").write("# @@UI_START@@" + UI_PY + "# @@UI_END@@\n")
+_cell_path = _os.path.join(_here, "app", "AEye_UI_update_cell.py")
+_cell_head = open(_cell_path, encoding="utf-8").read().split("# ---- AEye UI ----")[0]
+open(_cell_path, "w", encoding="utf-8").write(_cell_head + "# ---- AEye UI ----\n" + UI_PY.rstrip("\n") + "\n\ndemo.launch(share=True, **_launch_kw)\n")
 assert "\'\'\'" not in UI_PY
 for _c in cells:
     if "@@UI_PY@@" in _c["source"]:
@@ -819,7 +850,7 @@ assert "\'\'\'" not in APP_PY and not APP_PY.rstrip().endswith("\\")
 md("""
 ## 13) Publish the web app 🚀
 This turns the trained model into a **real web app with a permanent link** (a free Hugging Face Space), usable on any phone or laptop,
-no Colab needed. It has tabs for **screening**, **how to take the photo**, and **about the model**, in English and Arabic.
+no Colab needed. It is the same AEye app as step 12: landing page, photo guide, capture screen and result screen.
 
 **One-time setup (2 minutes):**
 1. Create a free account at **https://huggingface.co/join**

@@ -33,12 +33,12 @@ It is a **screening aid**: it decides who needs a blood test. It does not replac
 | **Label** | Anemic if hemoglobin is below the WHO threshold: 12 g/dL for women, 13 g/dL for men |
 | **Split** | By patient (train / validation / test), so no patient appears in both training and test |
 | **Models compared** | (1) colour features + logistic regression, (2) MobileNetV2 deep features + logistic regression, (3) fine-tuned MobileNetV2 |
-| **Selection** | Best model chosen on validation, reported once on the unseen test set, plus 5-fold cross-validation |
+| **Selection** | Best model chosen by 5-fold cross-validation (grouped by patient), then reported once on the unseen test set |
 | **Augmentation** | Flips, small rotations, zoom and brightness only: colour is never changed, because colour is the medical signal |
 
 ### Results
 From our training run (`AEye_training_run.ipynb`): 216 eyelid crops, 200 matched to a lab result (89 anemic, 111 not anemic),
-145 readable images after skipping 55 unreadable files. Split by patient: 98 train, 19 validation, 28 test.
+145 readable images after skipping 55 unreadable files (the notebook skips files that cannot be opened instead of crashing). Split by patient: 98 train, 19 validation, 28 test.
 
 | Model | Test accuracy | Sensitivity | Specificity | ROC-AUC | 5-fold CV accuracy |
 |---|---|---|---|---|---|
@@ -50,7 +50,7 @@ Majority-class baseline: 55.5%. Hemoglobin estimate: mean absolute error 1.88 g/
 
 **What we learned:** a 19-photo validation set picked the fine-tuned CNN, which then detected only 36% of anemic cases on unseen photos.
 For a screening tool, missing sick people is the worst error, so the app uses the model with the best cross-validated accuracy
-(colour features), and we select models by cross-validation from now on. Grad-CAM also showed the CNN attending to leftover white
+(colour features). The notebook now selects `BEST` by cross-validation, not by the validation set. Grad-CAM also showed the CNN attending to leftover white
 backgrounds in some crops, a shortcut we will remove before retraining.
 
 ### Reliability upgrade (step 11b)
@@ -89,7 +89,7 @@ Dataset crop examples: `assets/dataset-examples/`.
 3. Run the cells in order and upload the Kaggle zip when asked. Training takes about 15 minutes.
 4. Step 12 launches the AEye web app and prints a public link that opens on any phone.
 
-**Already trained and only want the new interface?** Paste `app/AEye_UI_update_cell.py` into a new cell in the same Colab session and run it. No retraining is needed.
+**Already trained and only want the new interface?** Paste `app/AEye_UI_update_cell.py` into a new cell in the same Colab session and run it. No retraining is needed. It launches the dark AEye interface and switches the app to the model with the best cross-validation score (and updates `config.json` so step 13 publishes that model).
 
 **Run on your own computer:** step 13 creates `anemiaeye_webapp.zip` (press Enter to skip the Hugging Face upload). Unzip it, then run `pip install -r requirements.txt` and `GRADIO_SHARE=True python app.py`.
 
@@ -118,4 +118,4 @@ Dataset crop examples: `assets/dataset-examples/`.
 Collect local phone photos with blood tests through partner clinics, run the model on the phone with TensorFlow Lite for offline use, add a colour reference card, and add an Arabic interface.
 
 ---
-<p align="center">Built during a 5-hour hackathon, December 2026 · [Team name]</p>
+<p align="center">Built during a 5-hour hackathon, December 2026 · Team AEye</p>
